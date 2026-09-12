@@ -37,9 +37,9 @@ log = logging.getLogger("kits")
 
 # ── Brand constants ───────────────────────────────────────────────────────────
 
-BRAND_COLOR   = 0x008000
-SUCCESS_COLOR = 0x008000
-ERROR_COLOR   = 0x008000
+BRAND_COLOR   = 0xFFFF00
+SUCCESS_COLOR = 0xFFFF00
+ERROR_COLOR   = 0xFFFF00
 
 # ── In-game D11 quick-chat triggers ──────────────────────────────────────────
 IN_GAME_TRIGGERS: Dict[str, str] = {
@@ -81,13 +81,13 @@ TRIGGER_CHOICES = [
 
 def _e(title: str, desc: str = "", color: int = BRAND_COLOR) -> discord.Embed:
     e = discord.Embed(title=title, description=desc, color=color)
-    e.set_thumbnail(url="https://cdn.discordapp.com/attachments/1507707741454733333/1534535429271982181/logo.png?ex=6a747afc&is=6a73297c&hm=78e03a83d263447a71137fd81b3774ec3bfe2e7e80889dcc8e49a20ab776852f")
+    e.set_thumbnail(url="https://cdn.discordapp.com/icons/1545261677401088152/1c3b8c7f91659dba75c3be9e2e020537.webp?size=1024")
     return e
 
 
 def ok_embed(title: str, desc: str = "") -> discord.Embed:
     e = discord.Embed(title=title, description=desc, color=SUCCESS_COLOR)
-    e.set_thumbnail(url="https://cdn.discordapp.com/attachments/1507707741454733333/1534535429271982181/logo.png?ex=6a747afc&is=6a73297c&hm=78e03a83d263447a71137fd81b3774ec3bfe2e7e80889dcc8e49a20ab776852f")
+    e.set_thumbnail(url="https://cdn.discordapp.com/icons/1545261677401088152/1c3b8c7f91659dba75c3be9e2e020537.webp?size=1024")
     return e
 
 
