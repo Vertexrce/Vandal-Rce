@@ -509,6 +509,24 @@ class ServerBot(commands.Bot):
             self.settings_cache = {}
             return False
 
+    def _attach_rcon_listener(self) -> None:
+        """Bridge RCON output into the on_rcon_line cog event when supported."""
+        client = getattr(self, "rcon", None)
+        add_listener = getattr(client, "add_listener", None)
+        if not callable(add_listener):
+            return
+        try:
+            add_listener(
+                lambda line: self.dispatch(
+                    "rcon_line",
+                    int(GUILD_ID or (self.guilds[0].id if self.guilds else 0)),
+                    line,
+                )
+            )
+            log.info("✅ RCON listener bridge enabled")
+        except Exception as e:
+            log.warning("⚠️ Failed to attach RCON listener bridge: %r", e)
+
     async def _init_rcon(self) -> bool:
         """
         Initialize RCON using connect_rcon from the rcon module.
@@ -555,6 +573,7 @@ class ServerBot(commands.Bot):
             self.rcon = conn
             self.send_server_message = send_server_message
             self.give_kit_to_player = give_kit_to_player
+            self._attach_rcon_listener()
 
             log.info(
                 "✅ RCON connected via connect_rcon: %s:%s (server_id=%s)",
@@ -601,15 +620,7 @@ class ServerBot(commands.Bot):
                         pass
                     break
 
-            try:
-                if hasattr(self.rcon, "add_listener") and callable(getattr(self.rcon, "add_listener")):
-                    gid_for_logs = GUILD_ID or (self.guilds[0].id if self.guilds else 0)
-                    self.rcon.add_listener(
-                        lambda line: self.dispatch("rcon_line", int(gid_for_logs), line)
-                    )
-                    log.info("✅ RCON listener bridge enabled")
-            except Exception as e:
-                log.warning("⚠️ Failed to attach RCON listener bridge: %r", e)
+            self._attach_rcon_listener()
 
             asyncio.create_task(_rcon_health_check(self))
             return True
@@ -647,82 +658,13 @@ class ServerBot(commands.Bot):
         return failed == 0
 
     async def _sync_slash_commands(self) -> bool:
-        """Sync slash commands with Discord.
-
-        Strategy
-        --------
-        - All commands are guild-synced to GUILD_ID so they only appear
-          inside the home server.
-        - The clan group (which contains /clan recruit) is also registered
-          globally so it pops up in every server the bot is invited to.
-        - Non-recruit commands are NOT in the global registry, so they are
-          invisible outside the home guild.
-        """
+        """Sync commands globally; no GUILD_ID is required for registration."""
         try:
-            if GUILD_ID:
-                guild_obj = discord.Object(id=int(GUILD_ID))
-
-                # Copy all global commands to the guild slot, then sync.
-                # This makes every command available in the home server.
-                self.tree.copy_global_to(guild=guild_obj)
-                await with_timeout(
-                    self.tree.sync(guild=guild_obj), timeout_seconds=30.0
-                )
-                log.info("✅ All commands synced to home guild %s", GUILD_ID)
-
-            # ── Global sync: /clan recruit ONLY ─────────────────────────────
-            # The recruit cog registers /clan recruit as a subcommand of the
-            # "clan" group.  That group may also contain other clan commands
-            # (e.g. /clan list, /clan info) that must NOT appear in other servers.
-            #
-            # Strategy:
-            #   1. Find the "clan" group in the global tree.
-            #   2. Pull out ONLY the "recruit" subcommand from it.
-            #   3. Build a brand-new, empty "clan" group and add just "recruit".
-            #   4. Clear the global tree and register that stripped group.
-            #   5. Sync globally — other servers see /clan recruit and nothing else.
-
-            self.tree.clear_commands(guild=None)
-
-            recruit_subcmd = None
-            all_global = self.tree.get_commands()  # empty after clear — use guild copy
-            # Re-fetch from the guild-synced copy so we still have the command objects
-            if GUILD_ID:
-                all_cmds = self.tree.get_commands(guild=discord.Object(id=int(GUILD_ID)))
-            else:
-                all_cmds = []
-
-            for cmd in all_cmds:
-                if not isinstance(cmd, discord.app_commands.Group):
-                    continue
-                children = getattr(cmd, "commands", [])
-                for child in children:
-                    if child.name.lower() == "recruit":
-                        recruit_subcmd = child
-                        break
-                if recruit_subcmd:
-                    break
-
-            if recruit_subcmd:
-                global_clan = discord.app_commands.Group(
-                    name="clan",
-                    description="Clan operations",
-                )
-                global_clan.add_command(recruit_subcmd)
-                self.tree.add_command(global_clan)
-                await with_timeout(self.tree.sync(), timeout_seconds=30.0)
-                log.info("✅ Global sync: /clan recruit registered globally")
-            else:
-                await with_timeout(self.tree.sync(), timeout_seconds=30.0)
-                log.warning(
-                    "⚠️ Global sync: /clan recruit not found — "
-                    "is cogs/recruit.py loaded and does it register under 'clan'?"
-                )
-
+            await with_timeout(self.tree.sync(), timeout_seconds=30.0)
+            log.info("✅ Global slash commands synced")
             return True
-
         except TimeoutError:
-            log.warning("⚠️ Slash command sync timed out")
+            log.warning("⚠️ Global slash command sync timed out")
             return False
         except Exception as e:
             log.exception("Slash sync failed: %s", e)
@@ -775,32 +717,7 @@ class ServerBot(commands.Bot):
                 root = getattr(interaction.command, "parent", None) or interaction.command
                 cmd_name = getattr(root, "name", "").lower()
 
-            # ── Guild lock ────────────────────────────────────────────────────
-            # All cogs are restricted to GUILD_ID.  The recruit cog is the only
-            # exception — it runs in any server the bot is invited to.
-            #
-            # Recruit is registered as /clan recruit, so we check both the root
-            # command name ("clan") AND the subcommand name ("recruit") to let it
-            # through in other servers.
-            if GUILD_ID and interaction.guild.id != int(GUILD_ID):
-                cog = getattr(interaction.command, "binding", None)
-                cog_name = type(cog).__name__.lower() if cog else ""
-                sub_name = getattr(interaction.command, "name", "").lower()
-                is_recruit = (
-                    "recruit" in cog_name
-                    or cmd_name == "recruit"
-                    or sub_name == "recruit"
-                    or cmd_name == "clan"   # /clan group only contains recruit in other servers
-                )
-                if not is_recruit:
-                    try:
-                        await interaction.response.send_message(
-                            "❌ This bot is not available in this server.",
-                            ephemeral=True,
-                        )
-                    except Exception:
-                        pass
-                    return False
+            # Commands are available in every guild where the bot is installed.
             # ─────────────────────────────────────────────────────────────────
 
             if cmd_name in _LINK_EXEMPT_SLASH:
