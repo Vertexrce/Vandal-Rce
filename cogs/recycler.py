@@ -1327,10 +1327,24 @@ class Recycler(commands.Cog):
         server_id: str,
         text: str,
     ) -> Any:
-        # Rust chat does not render Discord Markdown, so remove bold/italic
-        # asterisks before sending messages in-game.
-        game_text = str(text or "").replace("*", "")
-        command = f'say "{escape_quotes(f"<b>{chr(10) * 40}{game_text}</b>")}"'
+        # Rust chat does not render Discord Markdown, so remove Markdown-only
+        # asterisks before sending messages in-game.  Use the same Rust
+        # Console command as the working kits cog; plain `say` is not
+        # reliably delivered by the Rust Console Edition RCON bridge.
+        game_text = (
+            str(text or "")
+            .replace("*", "")
+            .replace("\r", " ")
+            .replace("\n", " ")
+        )
+        # Rust's Unity rich text parser requires `<color=#RRGGBB>`, not the
+        # shorthand `<#RRGGBB>` emitted by the original converter.
+        game_text = re.sub(
+            r"<#([0-9a-fA-F]{6})>",
+            r"<color=#\1>",
+            game_text,
+        )
+        command = f'global.say "{escape_quotes(game_text)}"'
         try:
             return await self.send_recycler_command(guild_id, server_id, command)
         except Exception as error:
