@@ -1476,10 +1476,23 @@ class DialARide(commands.Cog):
         self, server_id: str, text: str, guild_id: int | None = None
     ) -> Any:
         # Discord Markdown is useful in Discord logs but Rust chat renders
-        # the asterisks literally, producing messages such as ``****Vehicle``.
-        # Remove Markdown-only wrappers before sending the text in-game.
-        game_text = str(text or "").replace("*", "")
-        command = f'say "{escape_quotes(f"<b>{chr(10) * 40}{game_text}</b>")}"'
+        # the asterisks literally.  Use the same Rust Console command as the
+        # working kits cog; plain `say` is not reliably delivered by the
+        # Rust Console Edition RCON bridge.
+        game_text = (
+            str(text or "")
+            .replace("*", "")
+            .replace("\r", " ")
+            .replace("\n", " ")
+        )
+        # The original converter emitted `<#RRGGBB>`, but Rust's Unity rich
+        # text parser requires `<color=#RRGGBB>`.
+        game_text = re.sub(
+            r"<#([0-9a-fA-F]{6})>",
+            r"<color=#\1>",
+            game_text,
+        )
+        command = f'global.say "{escape_quotes(game_text)}"'
         try:
             if guild_id is None:
                 target = self.find_target(server_id)
