@@ -20,7 +20,7 @@ import json
 import logging
 import re
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 import aiosqlite
 import discord
@@ -125,6 +125,7 @@ async def _ensure_tables() -> None:
                 cooldown_minutes INTEGER NOT NULL DEFAULT 60,
                 vip_only         INTEGER NOT NULL DEFAULT 0,
                 custom_role_id   TEXT,
+                require_link     INTEGER NOT NULL DEFAULT 1,
                 copied_from      TEXT,
                 trigger_name     TEXT,
                 trigger_command  TEXT,
@@ -156,6 +157,12 @@ async def _ensure_tables() -> None:
             await db.execute("ALTER TABLE kit_configs ADD COLUMN trigger_name TEXT")
         if "trigger_command" not in existing_columns:
             await db.execute("ALTER TABLE kit_configs ADD COLUMN trigger_command TEXT")
+        if "require_link" not in existing_columns:
+            # Existing configurations behaved as linked-only, so preserve that
+            # behavior when upgrading an older database.
+            await db.execute(
+                "ALTER TABLE kit_configs ADD COLUMN require_link INTEGER NOT NULL DEFAULT 1"
+            )
         await db.commit()
 
 
@@ -171,6 +178,16 @@ async def get_server_row(guild_id: int, name: str) -> Optional[aiosqlite.Row]:
         return await cur.fetchone()
 
 
+async def get_server_row_by_id(guild_id: int, server_id: str) -> Optional[aiosqlite.Row]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM game_servers WHERE guild_id=? AND server_id=? LIMIT 1",
+            (guild_id, server_id),
+        )
+        return await cur.fetchone()
+
+
 async def get_all_server_rows(guild_id: int) -> List[aiosqlite.Row]:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
@@ -178,6 +195,14 @@ async def get_all_server_rows(guild_id: int) -> List[aiosqlite.Row]:
             "SELECT * FROM game_servers WHERE guild_id=? ORDER BY name",
             (guild_id,),
         )
+        return await cur.fetchall()
+
+
+async def get_all_server_connection_rows() -> List[aiosqlite.Row]:
+    """Return all registered servers so the cog can watch their RCON events."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM game_servers ORDER BY guild_id, name")
         return await cur.fetchall()
 
 
@@ -229,6 +254,7 @@ async def upsert_kit(
     cooldown_minutes: int,
     vip_only: bool,
     custom_role_id: Optional[str],
+    require_link: bool = True,
     copied_from: Optional[str] = None,
     trigger_name: Optional[str] = None,
     trigger_command: Optional[str] = None,
@@ -237,18 +263,20 @@ async def upsert_kit(
         await db.execute(
             """
             INSERT INTO kit_configs
-                (guild_id, server_id, kit_name, cooldown_minutes, vip_only, custom_role_id, copied_from, trigger_name, trigger_command, created_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?)
+                (guild_id, server_id, kit_name, cooldown_minutes, vip_only, custom_role_id, require_link, copied_from, trigger_name, trigger_command, created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT (guild_id, server_id, kit_name) DO UPDATE SET
                 cooldown_minutes = excluded.cooldown_minutes,
                 vip_only         = excluded.vip_only,
                 custom_role_id   = excluded.custom_role_id,
+                require_link     = excluded.require_link,
                 copied_from      = excluded.copied_from,
                 trigger_name     = excluded.trigger_name,
                 trigger_command  = excluded.trigger_command
             """,
             (guild_id, server_id, kit_name, cooldown_minutes, int(vip_only), custom_role_id,
-             copied_from, trigger_name, trigger_command, int(time.time() * 1000)),
+             int(require_link), copied_from, trigger_name, trigger_command,
+             int(time.time() * 1000)),
         )
         await db.commit()
 
@@ -263,7 +291,7 @@ async def delete_kit(guild_id: int, server_id: str, kit_name: str) -> bool:
         return (cur.rowcount or 0) > 0
 
 
-async def get_cooldown(guild_id: int, user_id: int, kit_name: str) -> Optional[aiosqlite.Row]:
+async def get_cooldown(guild_id: int, user_id: Union[int, str], kit_name: str) -> Optional[aiosqlite.Row]:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
@@ -274,7 +302,7 @@ async def get_cooldown(guild_id: int, user_id: int, kit_name: str) -> Optional[a
 
 
 async def set_cooldown(
-    guild_id: int, user_id: int, kit_name: str, server_name: str, duration_ms: int
+    guild_id: int, user_id: Union[int, str], kit_name: str, server_name: str, duration_ms: int
 ) -> None:
     now = int(time.time() * 1000)
     async with aiosqlite.connect(DB_PATH) as db:
@@ -507,6 +535,7 @@ async def _ac_kit(inter: discord.Interaction, current: str) -> List[app_commands
         meta  = f"{cd_str} cooldown"
         if k["vip_only"]:    meta += ", VIP"
         if k["custom_role_id"]: meta += ", Role Required"
+        if "require_link" in k.keys() and k["require_link"]: meta += ", Link Required"
         display = f"{label} ({meta})"
         if current.lower() in label.lower():
             choices.append(app_commands.Choice(name=display[:100], value=label))
@@ -555,6 +584,141 @@ class KitsCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        self._rcon_listener_tasks: Dict[str, asyncio.Task] = {}
+        self._claims_in_flight: set = set()
+
+    async def cog_load(self) -> None:
+        # The older implementation only exposed on_rcon_line and assumed
+        # another cog would dispatch it. Start the QuickChat listener here so
+        # this cog works on its own, like the known-good wheel-kit version.
+        asyncio.create_task(self._start_rcon_listeners())
+
+    async def cog_unload(self) -> None:
+        for task in self._rcon_listener_tasks.values():
+            task.cancel()
+        self._rcon_listener_tasks.clear()
+
+    async def _start_rcon_listeners(self) -> None:
+        try:
+            rows = await get_all_server_connection_rows()
+        except Exception as exc:
+            log.warning("[Kits] Could not load RCON servers: %s", exc)
+            return
+        for row in rows:
+            self._ensure_rcon_listener(row)
+
+    def _ensure_rcon_listener(self, server_row: aiosqlite.Row) -> None:
+        try:
+            values = dict(server_row)
+            guild_id = int(values["guild_id"])
+            server_id = str(values["server_id"])
+            host = str(
+                values.get("rcon_host")
+                or values.get("host")
+                or values.get("ip")
+                or values.get("address")
+                or ""
+            )
+            port = int(values.get("rcon_port") or values.get("port") or 28016)
+            password = str(
+                values.get("rcon_password")
+                or values.get("password")
+                or values.get("rcon_pass")
+                or ""
+            )
+        except (KeyError, TypeError, ValueError):
+            return
+        if not host or not password:
+            return
+        key = f"{guild_id}:{server_id}"
+        existing = self._rcon_listener_tasks.get(key)
+        if existing and not existing.done():
+            return
+        self._rcon_listener_tasks[key] = asyncio.create_task(
+            self._rcon_server_listener(guild_id, server_id, host, port, password)
+        )
+
+    async def _rcon_server_listener(
+        self,
+        guild_id: int,
+        server_id: str,
+        host: str,
+        port: int,
+        password: str,
+    ) -> None:
+        """Listen for Rust RCON Chat/QuickChat events and process them."""
+        try:
+            import websockets
+        except ImportError:
+            log.warning("[Kits] websockets is not installed; in-game triggers are disabled")
+            return
+
+        escaped_password = password.replace("/", "%2F")
+        urls = (
+            f"ws://{host}:{port}",
+            f"ws://{host}:{port}/{escaped_password}",
+            f"ws://{host}:{port}/?password={escaped_password}",
+            f"ws://{host}:{port}/ws",
+            f"ws://{host}:{port}/ws/{escaped_password}",
+        )
+        while True:
+            connected = False
+            try:
+                for url in urls:
+                    try:
+                        async with websockets.connect(
+                            url,
+                            open_timeout=10,
+                            close_timeout=4,
+                            ping_interval=20,
+                            ping_timeout=10,
+                        ) as ws:
+                            connected = True
+                            async for raw in ws:
+                                try:
+                                    event = json.loads(raw)
+                                except (TypeError, ValueError):
+                                    continue
+                                event_type = str(event.get("Type") or "").casefold()
+                                if event_type not in {"chat", "quickchat"}:
+                                    continue
+                                await self._handle_server_rcon_line(
+                                    guild_id, server_id, json.dumps(event)
+                                )
+                        if connected:
+                            break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        log.debug("[Kits] RCON listener connection failed for %s: %s", server_id, exc)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                log.debug("[Kits] RCON listener stopped for %s: %s", server_id, exc)
+            try:
+                await asyncio.sleep(30 if connected else 5)
+            except asyncio.CancelledError:
+                return
+
+    async def _handle_server_rcon_line(
+        self, guild_id: int, server_id: str, line: str
+    ) -> None:
+        guild = self.bot.get_guild(int(guild_id))
+        if guild is None:
+            return
+        match = self._match_ingame_trigger(line)
+        if not match:
+            return
+        _, full_command, gamertag = match
+        if not await kits_enabled(guild.id, server_id):
+            return
+        server_row = await get_server_row_by_id(guild.id, server_id)
+        if not server_row:
+            return
+        for kit_row in await get_all_kits(guild.id, server_id):
+            if kit_row["trigger_command"] == full_command:
+                await self._claim_from_ingame_trigger(guild, server_row, kit_row, gamertag)
+                return
 
     def _extract_ingame_player(self, prefix: str) -> str:
         prefix = re.sub(r"\x1b\[[0-9;]*m", "", prefix or "").strip()
@@ -566,39 +730,157 @@ class KitsCog(commands.Cog):
             return ""
         return candidate
 
+    def _ingame_event_payloads(self, line: str) -> List[Tuple[str, str]]:
+        """
+        Return (message, player) pairs from raw RCON text or QuickChat JSON.
+
+        The working wheel-kit cog receives events like:
+          {"Type":"QuickChat","Username":"Bob","Message":"I need Wood"}
+        while some RCON bridges send the Message value as another JSON string.
+        The old matcher treated the whole JSON blob as chat text, so it could
+        not find the player or the friendly prompt.
+        """
+        raw = str(line or "").strip()
+        payloads: List[Tuple[str, str]] = []
+
+        def walk(value, inherited_player: str = "") -> None:
+            if isinstance(value, dict):
+                player = str(
+                    value.get("Username")
+                    or value.get("username")
+                    or value.get("DisplayName")
+                    or value.get("displayName")
+                    or value.get("Player")
+                    or value.get("player")
+                    or inherited_player
+                    or ""
+                ).strip()
+                message = (
+                    value.get("Message")
+                    or value.get("message")
+                    or value.get("Text")
+                    or value.get("text")
+                    or value.get("Chat")
+                    or value.get("chat")
+                    or value.get("QuickChat")
+                    or value.get("quickChat")
+                )
+                if message is not None and not isinstance(message, (dict, list)):
+                    message_text = str(message).strip()
+                    if message_text:
+                        payloads.append((message_text, player))
+                        # Message is often an encoded JSON object containing
+                        # the actual Username/Message fields.
+                        try:
+                            nested = json.loads(message_text)
+                        except (TypeError, ValueError):
+                            nested = None
+                        if nested is not None:
+                            walk(nested, player)
+                for child in value.values():
+                    if isinstance(child, (dict, list)):
+                        walk(child, player)
+            elif isinstance(value, list):
+                for child in value:
+                    walk(child, inherited_player)
+
+        try:
+            decoded = json.loads(raw)
+        except (TypeError, ValueError):
+            decoded = None
+        if decoded is not None:
+            walk(decoded)
+
+        # Always retain the plain line as a fallback. This covers the
+        # "Player: I need Wood" format emitted by simpler RCON relays.
+        payloads.append((raw, ""))
+        return payloads
+
     def _match_ingame_trigger(self, line: str) -> Optional[Tuple[str, str, str]]:
-        text = str(line or "")
-        lowered = text.casefold()
-        for short_name, full_command in IN_GAME_TRIGGERS.items():
-            command_index = lowered.find(full_command.casefold())
-            short_index = lowered.find(short_name.casefold())
-            index = command_index if command_index >= 0 else short_index
-            if index < 0:
-                continue
-            player = self._extract_ingame_player(text[:index])
-            if player:
-                return short_name, full_command, player
+        raw_line = str(line or "")
+        for text, event_player in self._ingame_event_payloads(raw_line):
+            lowered = text.casefold()
+            for short_name, full_command in IN_GAME_TRIGGERS.items():
+                # Accept both forms:
+                #   the raw D11/RCON id (what QuickChat events usually carry)
+                #   the friendly prompt (what chat relays usually carry)
+                for needle in (full_command, short_name):
+                    index = lowered.find(needle.casefold())
+                    if index < 0:
+                        continue
+                    player = event_player or self._extract_ingame_player(text[:index])
+                    if not player and text != raw_line:
+                        player = self._extract_ingame_player(raw_line[:raw_line.casefold().find(needle.casefold())])
+                    if player:
+                        return short_name, full_command, player
         return None
 
-    async def _claim_from_ingame_trigger(self, guild: discord.Guild, server_row: aiosqlite.Row, kit_row: aiosqlite.Row, gamertag: str) -> None:
+    async def _claim_from_ingame_trigger(
+        self,
+        guild: discord.Guild,
+        server_row: aiosqlite.Row,
+        kit_row: aiosqlite.Row,
+        gamertag: str,
+    ) -> None:
+        # The standalone listener and a central RCON cog can both observe the
+        # same QuickChat. Prevent two simultaneous RCON gives before either
+        # path has had time to write its cooldown row.
+        claim_key = (
+            guild.id,
+            str(server_row["server_id"]),
+            str(kit_row["kit_name"]).casefold(),
+            gamertag.casefold(),
+        )
+        if claim_key in self._claims_in_flight:
+            return
+        self._claims_in_flight.add(claim_key)
+        try:
+            await self._claim_from_ingame_trigger_unlocked(
+                guild, server_row, kit_row, gamertag
+            )
+        finally:
+            self._claims_in_flight.discard(claim_key)
+
+    async def _claim_from_ingame_trigger_unlocked(
+        self,
+        guild: discord.Guild,
+        server_row: aiosqlite.Row,
+        kit_row: aiosqlite.Row,
+        gamertag: str,
+    ) -> None:
         guild_id = guild.id
         server_id = str(server_row["server_id"])
         kit_name = str(kit_row["kit_name"])
-        discord_id = await get_discord_id_for_gamertag(guild_id, gamertag)
-        if not discord_id:
+        require_link = bool(kit_row["require_link"]) if "require_link" in kit_row.keys() else True
+        # VIP and Discord-role checks necessarily require a linked Discord
+        # account even when the kit itself is configured as link-optional.
+        needs_discord_account = (
+            require_link or bool(kit_row["vip_only"]) or bool(kit_row["custom_role_id"])
+        )
+        discord_id = (
+            await get_discord_id_for_gamertag(guild_id, gamertag)
+            if needs_discord_account
+            else None
+        )
+        if require_link and not discord_id:
             log.info("[Kits] Ignoring trigger for unlinked in-game player %s", gamertag)
             return
-        member = guild.get_member(discord_id)
-        if member is None:
+        if needs_discord_account and not discord_id:
+            log.info("[Kits] Ignoring trigger for %s: Discord account required for VIP/role check", gamertag)
+            return
+        member = None
+        if discord_id:
+            member = guild.get_member(discord_id)
+        if discord_id and member is None:
             try:
                 member = await guild.fetch_member(discord_id)
             except discord.HTTPException:
                 return
-        if kit_row["vip_only"]:
+        if kit_row["vip_only"] and member is not None:
             vip_role = discord.utils.get(guild.roles, name="VIP")
             if not vip_role or vip_role not in member.roles:
                 return
-        if kit_row["custom_role_id"]:
+        if kit_row["custom_role_id"] and member is not None:
             try:
                 required_role = guild.get_role(int(kit_row["custom_role_id"]))
             except (TypeError, ValueError):
@@ -606,14 +888,17 @@ class KitsCog(commands.Cog):
             if required_role and required_role not in member.roles:
                 return
         now = int(time.time() * 1000)
-        cooldown = await get_cooldown(guild_id, discord_id, kit_name)
+        # Link-optional triggers still need an isolated cooldown key. Using
+        # None here would make every unlinked player share one cooldown.
+        cooldown_key = discord_id if discord_id is not None else f"ign:{gamertag.casefold()}"
+        cooldown = await get_cooldown(guild_id, cooldown_key, kit_name)
         if cooldown and cooldown["expires_at"] > now:
             return
         ok, response = await _rcon(self.bot, server_id, f'kit givetoplayer "{kit_name}" "{gamertag}"')
         if not ok:
             log.warning("[Kits] In-game trigger failed for %s/%s: %s", gamertag, kit_name, response)
             return
-        await set_cooldown(guild_id, discord_id, kit_name, str(server_row["name"]), int(kit_row["cooldown_minutes"]) * 60 * 1000)
+        await set_cooldown(guild_id, cooldown_key, kit_name, str(server_row["name"]), int(kit_row["cooldown_minutes"]) * 60 * 1000)
         try:
             await _rcon(self.bot, server_id, f'global.say <color=red>[KITS]</color> <b>{gamertag}</b> claimed <b>{kit_name}</b>')
         except Exception:
@@ -664,6 +949,7 @@ class KitsCog(commands.Cog):
         cooldown="Cooldown in minutes (required for add)",
         custom_role="Role required to claim this kit",
         vip="VIP-only kit?",
+        require_link="Require the player's Discord account to be linked for in-game triggers?",
         trigger="Optional in-game D11 quick-chat trigger",
     )
     @app_commands.choices(action=[
@@ -682,6 +968,7 @@ class KitsCog(commands.Cog):
         cooldown: Optional[app_commands.Range[int, 1, 10080]] = None,
         custom_role: Optional[discord.Role] = None,
         vip: bool = False,
+        require_link: bool = True,
         trigger: Optional[str] = None,
     ):
         if not _is_admin(inter):
@@ -721,12 +1008,14 @@ class KitsCog(commands.Cog):
                 cooldown_minutes=cooldown,
                 vip_only=vip,
                 custom_role_id=str(custom_role.id) if custom_role else None,
+                require_link=require_link,
                 trigger_name=trigger_name,
                 trigger_command=trigger,
             )
             desc  = f'Kit **{kit}** configured with a **{cooldown}-minute** cooldown.'
             if trigger_name:
                 desc += f"\n• In-game trigger: **{trigger_name}**"
+            desc += f"\n• Linked Discord account required: **{'Yes' if require_link else 'No'}**"
             if vip:         desc += "\n• VIP Only: Yes"
             if custom_role: desc += f"\n• Required Role: {custom_role.mention}"
             return await inter.followup.send(embed=ok_embed("Kits - Config", desc))
@@ -817,6 +1106,7 @@ class KitsCog(commands.Cog):
             cd_m = k["cooldown_minutes"] % 60
             cd_s = f"{cd_h}h {cd_m}m" if cd_h and cd_m else (f"{cd_h}h" if cd_h else f"{cd_m}m")
             val  = f"Cooldown: {cd_s}\nVIP Only: {'Yes' if k['vip_only'] else 'No'}"
+            val += f"\nDiscord Link Required: {'Yes' if ('require_link' not in k.keys() or k['require_link']) else 'No'}"
             if k["custom_role_id"]:
                 val += f"\nRequired Role: <@&{k['custom_role_id']}>"
             e.add_field(name=k["kit_name"], value=val, inline=True)
@@ -865,11 +1155,22 @@ class KitsCog(commands.Cog):
                     "Kits - Claim", f"You need the **{req_role.name}** role to claim the **{kit}** kit."
                 ))
 
-        # Gamertag check
+        # A Discord claim always needs a gamertag because RCON's
+        # `kit givetoplayer` command must know which in-game player receives
+        # the kit. `require_link=False` therefore relaxes the *in-game
+        # trigger's Discord lookup*, but cannot safely remove this check from
+        # `/kits claim`.
+        require_link = bool(kit_row["require_link"]) if "require_link" in kit_row.keys() else True
         gamertag = await get_gamertag(inter.guild.id, inter.user.id)
         if not gamertag:
             return await inter.followup.send(embed=_e(
-                "Kits - Claim", "You haven't linked your gamertag yet. Use `/link` first."
+                "Kits - Claim",
+                "You haven't linked your gamertag yet. Use `/link` first.\n"
+                + (
+                    "This kit also requires a linked Discord account."
+                    if require_link
+                    else "Discord claims still need a linked gamertag so the server knows who to give the kit to."
+                ),
             ))
 
         # Cooldown check
@@ -1117,6 +1418,7 @@ class KitsCog(commands.Cog):
                     cooldown_minutes=b["cooldown_minutes"],
                     vip_only=bool(b["vip_only"]),
                     custom_role_id=b["custom_role_id"],
+                    require_link=bool(b["require_link"]) if "require_link" in b.keys() else True,
                     copied_from=b.get("copied_from"),
                     trigger_name=b.get("trigger_name"),
                     trigger_command=b.get("trigger_command"),
@@ -1204,6 +1506,7 @@ class KitsCog(commands.Cog):
                     cooldown_minutes=k["cooldown_minutes"],
                     vip_only=bool(k["vip_only"]),
                     custom_role_id=k["custom_role_id"],
+                    require_link=bool(k["require_link"]) if "require_link" in k.keys() else True,
                     copied_from=from_server,
                     trigger_name=k["trigger_name"],
                     trigger_command=k["trigger_command"],
@@ -1280,6 +1583,9 @@ class KitsCog(commands.Cog):
                 f"**{k['kit_name']}** — {k['cooldown_minutes']}m cooldown"
                 + (" | VIP" if k["vip_only"] else "")
                 + (f" | Role: <@&{k['custom_role_id']}>" if k["custom_role_id"] else "")
+                + (
+                    f" | Link required: {'Yes' if ('require_link' not in k.keys() or k['require_link']) else 'No'}"
+                )
                 + "\n"
             )
         if len(kit_rows) > 10:
