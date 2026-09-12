@@ -80,6 +80,19 @@ async def _init_db():
                 UNIQUE(guild_id, rcon_host, rcon_port)
             )
         """)
+        # Older versions of pop.py created the same table without these
+        # manager-specific columns. Add them in place so /game-server add,
+        # edit, list, and remove work without deleting existing servers.
+        cur = await db.execute("PRAGMA table_info(game_servers)")
+        existing_columns = {str(row[1]) for row in await cur.fetchall()}
+        migrations = {
+            "region": "ALTER TABLE game_servers ADD COLUMN region TEXT NOT NULL DEFAULT ''",
+            "added_by": "ALTER TABLE game_servers ADD COLUMN added_by INTEGER NOT NULL DEFAULT 0",
+            "added_at": "ALTER TABLE game_servers ADD COLUMN added_at INTEGER NOT NULL DEFAULT 0",
+        }
+        for column, statement in migrations.items():
+            if column not in existing_columns:
+                await db.execute(statement)
         await db.execute("""
             CREATE TABLE IF NOT EXISTS guild_event_servers (
                 guild_id    INTEGER NOT NULL,
@@ -447,7 +460,7 @@ class GameServersCog(commands.Cog):
             )
 
         if await _fetchone(
-            "SELECT id FROM game_servers WHERE guild_id=? AND LOWER(name)=LOWER(?)",
+            "SELECT server_id FROM game_servers WHERE guild_id=? AND LOWER(name)=LOWER(?)",
             (inter.guild.id, name),
         ):
             return await inter.followup.send(
@@ -457,7 +470,7 @@ class GameServersCog(commands.Cog):
             )
 
         if await _fetchone(
-            "SELECT id FROM game_servers WHERE guild_id=? AND rcon_host=? AND rcon_port=?",
+            "SELECT server_id FROM game_servers WHERE guild_id=? AND rcon_host=? AND rcon_port=?",
             (inter.guild.id, host, port),
         ):
             return await inter.followup.send(
@@ -560,7 +573,7 @@ class GameServersCog(commands.Cog):
 
         if new_name.lower() != modal.original_name.lower():
             if await _fetchone(
-                "SELECT id FROM game_servers WHERE guild_id=? AND LOWER(name)=LOWER(?) AND name!=?",
+                "SELECT server_id FROM game_servers WHERE guild_id=? AND LOWER(name)=LOWER(?) AND name!=?",
                 (inter.guild.id, new_name, modal.original_name),
             ):
                 return await inter.followup.send(
@@ -680,7 +693,7 @@ class GameServersCog(commands.Cog):
             )
 
         row = await _fetchone(
-            "SELECT id FROM game_servers WHERE guild_id=? AND name=?",
+            "SELECT server_id FROM game_servers WHERE guild_id=? AND name=?",
             (inter.guild.id, server),
         )
         if not row:
