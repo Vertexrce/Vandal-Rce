@@ -5,7 +5,7 @@
 # • Reads RCON host / port / password from the game_servers DB table.
 #   Add servers with /game-server add — no env vars needed.
 # • Starts one WebSocket RCON polling loop per registered server.
-# • Updates the bot's Discord presence (🎮 Players / 🔴 Offline).
+# • Updates the bot's Discord presence with active Discord and configured-server counts.
 # • Posts / live-edits a status embed in a configured channel.
 # • /pop              — Show current population (autocomplete server name).
 # • /pop-status       — Admin sub-commands: setchannel, unsetchannel, post.
@@ -612,6 +612,7 @@ class PopCog(commands.Cog):
         await self._ensure_schema()
         await self._reload_servers()
         self._db_refresh.start()
+        await self._update_presence()
         log.info("[PopCog] loaded — tracking %d server(s)", len(self.states))
 
     async def cog_unload(self) -> None:
@@ -914,23 +915,28 @@ class PopCog(commands.Cog):
         await self._update_presence(s)
         await self._update_status_message(s)
 
-    async def _update_presence(self, s: PopulationState) -> None:
+    async def _update_presence(self, s: Optional[PopulationState] = None) -> None:
         if not self.bot.is_ready():
             return
         # Discord has one global bot presence, not one presence per guild.
         # Keep it generic so one guild's server name/count is not shown to
-        # everyone who shares the bot.
+        # everyone who shares the bot. The counts are intentionally global:
+        # "Discords" means guilds the bot is currently in, while "Servers"
+        # means game servers configured in the shared database.
         try:
-            if s.online:
-                await self.bot.change_presence(
-                    status=discord.Status.online,
-                    activity=discord.Game(name="🎮 Use /pop for server status"),
-                )
-            else:
-                await self.bot.change_presence(
-                    status=discord.Status.dnd,
-                    activity=discord.Game(name="🔴 Server status unavailable"),
-                )
+            discord_count = len(self.bot.guilds)
+            server_count = len(self.states)
+            any_server_online = any(state.online for state in self.states.values())
+            discord_label = "Discord" if discord_count == 1 else "Discords"
+            server_label = "Server" if server_count == 1 else "Servers"
+            activity_name = (
+                f"🌐 {discord_count} {discord_label} • "
+                f"🎮 {server_count} {server_label} • /pop"
+            )
+            await self.bot.change_presence(
+                status=discord.Status.online if (s.online if s else any_server_online) else discord.Status.dnd,
+                activity=discord.Game(name=activity_name),
+            )
         except Exception:
             log.exception("[PopCog] Failed to set presence")
 
@@ -1231,12 +1237,23 @@ class PopCog(commands.Cog):
     @commands.Cog.listener()
     async def on_ready(self) -> None:
         """Restore saved thumbnail URL from DB on startup."""
+        await self._update_presence()
         for guild in self.bot.guilds:
             saved = await self._get_setting(guild.id, "thumbnail_url")
             if saved:
                 builtins.THUMBNAIL_URL = saved
                 log.info("[Thumbnail] Restored URL from DB (guild %s): %s", guild.id, saved)
                 return
+
+    @commands.Cog.listener()
+    async def on_guild_join(self, _guild: discord.Guild) -> None:
+        """Refresh the global presence immediately when the bot joins a guild."""
+        await self._update_presence()
+
+    @commands.Cog.listener()
+    async def on_guild_remove(self, _guild: discord.Guild) -> None:
+        """Refresh the global presence immediately when the bot leaves a guild."""
+        await self._update_presence()
 
     # ── Error handler ─────────────────────────────────────────────────────────
 
