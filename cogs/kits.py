@@ -37,9 +37,9 @@ log = logging.getLogger("kits")
 
 # ── Brand constants ───────────────────────────────────────────────────────────
 
-BRAND_COLOR   = 0xFFFF00
-SUCCESS_COLOR = 0xFFFF00
-ERROR_COLOR   = 0xFFFF00
+BRAND_COLOR   = 0x008000
+SUCCESS_COLOR = 0x008000
+ERROR_COLOR   = 0x008000
 
 # ── In-game D11 quick-chat triggers ──────────────────────────────────────────
 IN_GAME_TRIGGERS: Dict[str, str] = {
@@ -81,13 +81,13 @@ TRIGGER_CHOICES = [
 
 def _e(title: str, desc: str = "", color: int = BRAND_COLOR) -> discord.Embed:
     e = discord.Embed(title=title, description=desc, color=color)
-    e.set_thumbnail(url="https://cdn.discordapp.com/icons/1545261677401088152/1c3b8c7f91659dba75c3be9e2e020537.webp?size=1024")
+    e.set_thumbnail(url="https://cdn.discordapp.com/attachments/1507707741454733333/1534535429271982181/logo.png?ex=6a747afc&is=6a73297c&hm=78e03a83d263447a71137fd81b3774ec3bfe2e7e80889dcc8e49a20ab776852f")
     return e
 
 
 def ok_embed(title: str, desc: str = "") -> discord.Embed:
     e = discord.Embed(title=title, description=desc, color=SUCCESS_COLOR)
-    e.set_thumbnail(url="https://cdn.discordapp.com/icons/1545261677401088152/1c3b8c7f91659dba75c3be9e2e020537.webp?size=1024")
+    e.set_thumbnail(url="https://cdn.discordapp.com/attachments/1507707741454733333/1534535429271982181/logo.png?ex=6a747afc&is=6a73297c&hm=78e03a83d263447a71137fd81b3774ec3bfe2e7e80889dcc8e49a20ab776852f")
     return e
 
 
@@ -679,8 +679,16 @@ class KitsCog(commands.Cog):
                                     event = json.loads(raw)
                                 except (TypeError, ValueError):
                                     continue
-                                event_type = str(event.get("Type") or "").casefold()
-                                if event_type not in {"chat", "quickchat"}:
+                                event_type = str(event.get("Type") or "").strip().casefold()
+                                # Different RCON bridges call this event
+                                # QuickChat, QUICKCHAT, Chat, or omit Type
+                                # entirely. The matcher is already strict
+                                # about known prompts, so let it decide
+                                # whether an event is relevant.
+                                if (
+                                    event_type not in {"", "chat", "quickchat", "quick_chat"}
+                                    and not self._match_ingame_trigger(json.dumps(event))
+                                ):
                                     continue
                                 await self._handle_server_rcon_line(
                                     guild_id, server_id, json.dumps(event)
@@ -709,14 +717,14 @@ class KitsCog(commands.Cog):
         match = self._match_ingame_trigger(line)
         if not match:
             return
-        _, full_command, gamertag = match
+        trigger_name, full_command, gamertag = match
         if not await kits_enabled(guild.id, server_id):
             return
         server_row = await get_server_row_by_id(guild.id, server_id)
         if not server_row:
             return
         for kit_row in await get_all_kits(guild.id, server_id):
-            if kit_row["trigger_command"] == full_command:
+            if self._kit_trigger_matches(kit_row, trigger_name, full_command):
                 await self._claim_from_ingame_trigger(guild, server_row, kit_row, gamertag)
                 return
 
@@ -724,9 +732,19 @@ class KitsCog(commands.Cog):
         prefix = re.sub(r"\x1b\[[0-9;]*m", "", prefix or "").strip()
         prefix = re.sub(r"^\[[^\]]+\]\s*", "", prefix)
         prefix = re.sub(r"^(?:chat|global|local|team|player|user|name)\s*[-:=]\s*", "", prefix, flags=re.IGNORECASE)
-        parts = re.split(r"\s*[:|>]\s*", prefix)
-        candidate = parts[-1].strip(" <>[]()\"'") if parts else prefix.strip()
-        if not candidate or len(candidate) > 64 or candidate.lower() in {"chat", "global", "local", "team", "server", "rcon"}:
+        parts = [part.strip() for part in re.split(r"\s*[:|>]\s*", prefix) if part.strip()]
+        candidate = parts[-1].strip(" <>[]()\"'/\\") if parts else prefix.strip(" <>[]()\"'/\\")
+        if (
+            not candidate
+            or len(candidate) > 64
+            or not re.search(r"[A-Za-z0-9]", candidate)
+            or candidate.lower() in {
+                "chat", "global", "local", "team", "server", "rcon",
+                "quickchat", "message", "text", "type", "webrcon",
+                "web-rcon", "web rcon", "websocket",
+            }
+            or candidate.startswith(("{", "[", "\""))
+        ):
             return ""
         return candidate
 
@@ -750,8 +768,15 @@ class KitsCog(commands.Cog):
                     or value.get("username")
                     or value.get("DisplayName")
                     or value.get("displayName")
+                    or value.get("PlayerName")
+                    or value.get("playerName")
+                    or value.get("player_name")
                     or value.get("Player")
                     or value.get("player")
+                    or value.get("Username")
+                    or value.get("username")
+                    or value.get("User")
+                    or value.get("user")
                     or inherited_player
                     or ""
                 ).strip()
@@ -808,12 +833,29 @@ class KitsCog(commands.Cog):
                     index = lowered.find(needle.casefold())
                     if index < 0:
                         continue
-                    player = event_player or self._extract_ingame_player(text[:index])
-                    if not player and text != raw_line:
-                        player = self._extract_ingame_player(raw_line[:raw_line.casefold().find(needle.casefold())])
+                    player = self._extract_ingame_player(
+                        event_player or text[:index]
+                    )
                     if player:
                         return short_name, full_command, player
         return None
+
+    @staticmethod
+    def _kit_trigger_matches(
+        kit_row: aiosqlite.Row,
+        trigger_name: str,
+        full_command: str,
+    ) -> bool:
+        """Match both current raw D11 IDs and older friendly-label configs."""
+        configured = str(kit_row["trigger_command"] or "").strip().casefold()
+        if not configured:
+            return False
+        normalize = lambda value: re.sub(r"\s+", " ", str(value).strip().casefold())
+        configured = normalize(configured)
+        return configured in {
+            normalize(trigger_name),
+            normalize(full_command),
+        }
 
     async def _claim_from_ingame_trigger(
         self,
@@ -857,11 +899,11 @@ class KitsCog(commands.Cog):
         needs_discord_account = (
             require_link or bool(kit_row["vip_only"]) or bool(kit_row["custom_role_id"])
         )
-        discord_id = (
-            await get_discord_id_for_gamertag(guild_id, gamertag)
-            if needs_discord_account
-            else None
-        )
+        # Look up an existing link even when the kit is link-optional. That
+        # lets `/kits claim` and an in-game trigger share the same cooldown
+        # for linked players, while still allowing unlinked players to use
+        # link-optional kits with an IGN-based cooldown key.
+        discord_id = await get_discord_id_for_gamertag(guild_id, gamertag)
         if require_link and not discord_id:
             log.info("[Kits] Ignoring trigger for unlinked in-game player %s", gamertag)
             return
@@ -890,15 +932,46 @@ class KitsCog(commands.Cog):
         now = int(time.time() * 1000)
         # Link-optional triggers still need an isolated cooldown key. Using
         # None here would make every unlinked player share one cooldown.
-        cooldown_key = discord_id if discord_id is not None else f"ign:{gamertag.casefold()}"
-        cooldown = await get_cooldown(guild_id, cooldown_key, kit_name)
+        ign_cooldown_key = f"ign:{gamertag.strip().casefold()}"
+        cooldown_keys = (
+            [discord_id, ign_cooldown_key]
+            if discord_id is not None
+            else [ign_cooldown_key]
+        )
+        cooldown = None
+        for cooldown_key in cooldown_keys:
+            cooldown = await get_cooldown(guild_id, cooldown_key, kit_name)
+            if cooldown and cooldown["expires_at"] > now:
+                break
         if cooldown and cooldown["expires_at"] > now:
+            remaining = cooldown["expires_at"] - now
+            time_str = _fmt_remaining(remaining)
+            # Keep this wording identical to the /kits claim cooldown
+            # announcement so players receive the same feedback either way.
+            try:
+                await _rcon(
+                    self.bot,
+                    server_id,
+                    f'global.say <color=red>[KITS]</color> <b>{gamertag}</b>, '
+                    f'you are on cooldown for: {time_str} before you can claim '
+                    f'<b>{kit_name}</b>',
+                )
+            except Exception:
+                pass
             return
         ok, response = await _rcon(self.bot, server_id, f'kit givetoplayer "{kit_name}" "{gamertag}"')
         if not ok:
             log.warning("[Kits] In-game trigger failed for %s/%s: %s", gamertag, kit_name, response)
             return
-        await set_cooldown(guild_id, cooldown_key, kit_name, str(server_row["name"]), int(kit_row["cooldown_minutes"]) * 60 * 1000)
+        cooldown_ms = int(kit_row["cooldown_minutes"]) * 60 * 1000
+        for cooldown_key in dict.fromkeys(cooldown_keys):
+            await set_cooldown(
+                guild_id,
+                cooldown_key,
+                kit_name,
+                str(server_row["name"]),
+                cooldown_ms,
+            )
         try:
             await _rcon(self.bot, server_id, f'global.say <color=red>[KITS]</color> <b>{gamertag}</b> claimed <b>{kit_name}</b>')
         except Exception:
@@ -924,14 +997,14 @@ class KitsCog(commands.Cog):
         match = self._match_ingame_trigger(str(line))
         if not match:
             return
-        _, full_command, gamertag = match
+        trigger_name, full_command, gamertag = match
         rows = await get_all_server_rows(guild.id)
         for server_row in rows:
             server_id = str(server_row["server_id"])
             if not await kits_enabled(guild.id, server_id):
                 continue
             for kit_row in await get_all_kits(guild.id, server_id):
-                if kit_row["trigger_command"] == full_command:
+                if self._kit_trigger_matches(kit_row, trigger_name, full_command):
                     await self._claim_from_ingame_trigger(guild, server_row, kit_row, gamertag)
                     return
 
@@ -1175,7 +1248,12 @@ class KitsCog(commands.Cog):
 
         # Cooldown check
         now        = int(time.time() * 1000)
-        cd_row     = await get_cooldown(inter.guild.id, inter.user.id, kit)
+        ign_cooldown_key = f"ign:{gamertag.strip().casefold()}"
+        cd_row = await get_cooldown(inter.guild.id, inter.user.id, kit)
+        if not cd_row:
+            # An in-game trigger may have been claimed before the account
+            # link was normalized, so also check the stable IGN key.
+            cd_row = await get_cooldown(inter.guild.id, ign_cooldown_key, kit)
         cd_ms      = kit_row["cooldown_minutes"] * 60 * 1000
 
         if cd_row and cd_row["expires_at"] > now:
@@ -1204,7 +1282,10 @@ class KitsCog(commands.Cog):
             ))
 
         # Save cooldown
+        # Store both identities so either `/kits claim` or an in-game trigger
+        # sees this same cooldown.
         await set_cooldown(inter.guild.id, inter.user.id, kit, server, cd_ms)
+        await set_cooldown(inter.guild.id, ign_cooldown_key, kit, server, cd_ms)
 
         # In-game announce
         try:
