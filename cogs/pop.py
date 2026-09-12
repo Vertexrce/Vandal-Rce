@@ -19,7 +19,6 @@ import logging
 import os
 import re
 import time
-import uuid
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 from urllib.parse import quote
@@ -30,8 +29,6 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from db import DB_PATH
-from config import GUILD_ID as _GUILD_ID
-
 log = logging.getLogger("SolarixPop")
 
 BRAND = os.getenv("BOT_BRAND", "")
@@ -62,8 +59,17 @@ def _current_thumb() -> Optional[str]:
 # ── Population state ──────────────────────────────────────────────────────────
 
 class PopulationState:
-    def __init__(self, server_id: str, name: str, host: str, port: int, password: str) -> None:
+    def __init__(
+        self,
+        server_id: str,
+        guild_id: int,
+        name: str,
+        host: str,
+        port: int,
+        password: str,
+    ) -> None:
         self.server_id   = server_id
+        self.guild_id    = guild_id
         self.name        = name
         self.host        = host
         self.port        = port
@@ -534,12 +540,20 @@ class OnlinePlayersView(discord.ui.View):
         if not cog:
             return await interaction.response.send_message("Pop tracking not loaded.", ephemeral=True)
 
-        # Find the first online server (or the pinned server_id from the button's custom_id)
+        # Never let a button in one guild resolve to a server owned by another
+        # guild. The generic persistent view falls back to the first server in
+        # the current guild only.
         s: Optional[PopulationState] = None
+        guild_id = interaction.guild.id if interaction.guild else 0
         if self.server_id and self.server_id in cog.states:
-            s = cog.states[self.server_id]
-        elif cog.states:
-            s = next(iter(cog.states.values()))
+            candidate = cog.states[self.server_id]
+            if candidate.guild_id == guild_id:
+                s = candidate
+        elif guild_id:
+            s = next(
+                (state for state in cog.states.values() if state.guild_id == guild_id),
+                None,
+            )
 
         if not s or not s.online:
             srv_name = s.name if s else "the server"
@@ -651,40 +665,14 @@ class PopCog(commands.Cog):
     async def _load_servers_from_db(self) -> List[dict]:
         async with aiosqlite.connect(DB_PATH) as db:
             db.row_factory = aiosqlite.Row
-            if _GUILD_ID:
-                cur = await db.execute(
-                    "SELECT server_id, name, rcon_host, rcon_port, rcon_password "
-                    "FROM game_servers WHERE guild_id=?",
-                    (int(_GUILD_ID),),
-                )
-            else:
-                cur = await db.execute(
-                    "SELECT server_id, name, rcon_host, rcon_port, rcon_password FROM game_servers"
-                )
-            return [dict(r) for r in await cur.fetchall()]
-
-    async def _add_server(
-        self,
-        *,
-        guild_id: int,
-        name: str,
-        host: str,
-        port: int,
-        password: str,
-    ) -> str:
-        """Persist a server entered through /pop-server add."""
-        server_id = uuid.uuid4().hex
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute(
-                """
-                INSERT INTO game_servers
-                    (server_id, guild_id, name, rcon_host, rcon_port, rcon_password)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (server_id, guild_id, name, host, port, password),
+            # Track every guild's servers in the background, but never expose
+            # this full list directly to a command. Commands filter by the
+            # interaction's guild_id below.
+            cur = await db.execute(
+                "SELECT server_id, guild_id, name, rcon_host, rcon_port, rcon_password "
+                "FROM game_servers"
             )
-            await db.commit()
-        return server_id
+            return [dict(r) for r in await cur.fetchall()]
 
     async def _get_setting(self, guild_id: int, key: str) -> Optional[str]:
         async with aiosqlite.connect(DB_PATH) as db:
@@ -725,6 +713,7 @@ class PopCog(commands.Cog):
             if sid not in self.states:
                 s = PopulationState(
                     server_id=sid,
+                    guild_id=int(row["guild_id"]),
                     name=row["name"],
                     host=row["rcon_host"],
                     port=int(row["rcon_port"]),
@@ -733,6 +722,15 @@ class PopCog(commands.Cog):
                 self.states[sid] = s
                 self._loops[sid] = asyncio.create_task(self._rcon_loop(s))
                 log.info("[PopCog] Started RCON loop for %s (%s)", row["name"], sid)
+            else:
+                # Pick up edits made through /game-server edit without
+                # requiring a bot restart.
+                s = self.states[sid]
+                s.guild_id = int(row["guild_id"])
+                s.name = row["name"]
+                s.host = row["rcon_host"]
+                s.port = int(row["rcon_port"])
+                s.password = row["rcon_password"]
 
         # Cancel loops for removed servers
         for sid in list(self._loops):
@@ -919,20 +917,19 @@ class PopCog(commands.Cog):
     async def _update_presence(self, s: PopulationState) -> None:
         if not self.bot.is_ready():
             return
-        # Use the first state as the primary for presence
-        primary = next(iter(self.states.values()), s) if self.states else s
-        if primary.server_id != s.server_id and len(self.states) > 1:
-            return
+        # Discord has one global bot presence, not one presence per guild.
+        # Keep it generic so one guild's server name/count is not shown to
+        # everyone who shares the bot.
         try:
             if s.online:
                 await self.bot.change_presence(
                     status=discord.Status.online,
-                    activity=discord.Game(name=f"🎮 Players: {s.current}/{s.maximum} | ⏳ Queue: {s.queued}"),
+                    activity=discord.Game(name="🎮 Use /pop for server status"),
                 )
             else:
                 await self.bot.change_presence(
                     status=discord.Status.dnd,
-                    activity=discord.Game(name=f"🔴 Offline | {s.name}"),
+                    activity=discord.Game(name="🔴 Server status unavailable"),
                 )
         except Exception:
             log.exception("[PopCog] Failed to set presence")
@@ -957,6 +954,11 @@ class PopCog(commands.Cog):
             if not isinstance(channel, discord.TextChannel):
                 continue
 
+            # A status channel only receives servers configured in that same
+            # Discord guild. This is the important privacy boundary.
+            if s.guild_id != guild_id:
+                continue
+
             # Build embed — _build_pop_embed reads builtins.THUMBNAIL_URL at call-time
             embed  = _build_pop_embed(s, with_gif=True)
             view   = OnlinePlayersView(server_id=s.server_id)
@@ -966,7 +968,7 @@ class PopCog(commands.Cog):
             if cached is None:
                 # Try to find an existing message in the channel
                 try:
-                    expected = f"{BRAND} {s.name}".lower()
+                    expected = s.name.lower()
                     async for m in channel.history(limit=50):
                         if m.author.id == self.bot.user.id and m.embeds:
                             if (m.embeds[0].title or "").lower() == expected:
@@ -998,9 +1000,16 @@ class PopCog(commands.Cog):
     # ── /pop command ──────────────────────────────────────────────────────────
 
     async def _server_autocomplete(self, inter: discord.Interaction, current: str):
+        if not inter.guild:
+            return []
+        try:
+            await self._reload_servers()
+        except Exception:
+            log.exception("[PopCog] Could not refresh servers for autocomplete")
         return [
             app_commands.Choice(name=s.name, value=s.server_id)
             for s in self.states.values()
+            if s.guild_id == inter.guild.id
             if current.lower() in s.name.lower()
         ][:25]
 
@@ -1010,17 +1019,41 @@ class PopCog(commands.Cog):
     async def pop(self, inter: discord.Interaction, server: str = "") -> None:
         await inter.response.defer(ephemeral=True)
 
-        if not self.states:
+        if not inter.guild:
             return await inter.followup.send(
-                "ℹ️ No game server is configured yet. An administrator can add one with "
-                "**/pop-server add**.",
+                "❌ This command can only be used inside a Discord server.",
                 ephemeral=True,
             )
 
-        if server and server in self.states:
-            targets = [self.states[server]]
+        # The game-server cog owns writes to game_servers. Refresh here so a
+        # newly added server appears immediately, without waiting for the
+        # one-minute background refresh loop.
+        try:
+            await self._reload_servers()
+        except Exception:
+            log.exception("[PopCog] Could not refresh servers for /pop")
+
+        guild_states = [
+            state for state in self.states.values()
+            if state.guild_id == inter.guild.id
+        ]
+        if not guild_states:
+            return await inter.followup.send(
+                "ℹ️ No game server is configured yet. An administrator can add one with "
+                "**/game-server add**.",
+                ephemeral=True,
+            )
+
+        if server:
+            selected = next((s for s in guild_states if s.server_id == server), None)
+            if selected is None:
+                return await inter.followup.send(
+                    "❌ That server is not configured in this Discord server.",
+                    ephemeral=True,
+                )
+            targets = [selected]
         else:
-            targets = list(self.states.values())
+            targets = guild_states
 
         unavailable = [s for s in targets if not s.online]
         targets = [s for s in targets if s.online]
@@ -1055,13 +1088,24 @@ class PopCog(commands.Cog):
     @commands.guild_only()
     async def pop_prefix(self, ctx: commands.Context) -> None:
         """Public prefix version: !pop."""
-        if not self.states:
+        if not ctx.guild:
+            return
+
+        try:
+            await self._reload_servers()
+        except Exception:
+            log.exception("[PopCog] Could not refresh servers for !pop")
+
+        targets = [
+            state for state in self.states.values()
+            if state.guild_id == ctx.guild.id
+        ]
+        if not targets:
             return await ctx.send(
                 "ℹ️ No game server is configured yet. An administrator can add one with "
-                "**/pop-server add**."
+                "**/game-server add**."
             )
 
-        targets = list(self.states.values())
         unavailable = [s for s in targets if not s.online]
         targets = [s for s in targets if s.online]
         if not targets:
@@ -1084,27 +1128,6 @@ class PopCog(commands.Cog):
         if file:
             kwargs["file"] = file
         await ctx.send(**kwargs)
-
-    pop_server = app_commands.Group(
-        name="pop-server",
-        description="Manage servers used by population tracking",
-    )
-
-    @pop_server.command(
-        name="add",
-        description="Add a server for population tracking (admin only)",
-    )
-    async def pop_server_add(self, inter: discord.Interaction) -> None:
-        """Open PopCog's self-contained RCON server modal."""
-        if not inter.guild:
-            return await inter.response.send_message("Server only.", ephemeral=True)
-        if not (
-            isinstance(inter.user, discord.Member)
-            and inter.user.guild_permissions.administrator
-        ):
-            return await inter.response.send_message("❌ Administrator only.", ephemeral=True)
-
-        await inter.response.send_modal(AddPopServerModal(self, inter.guild.id))
 
     # ── /pop-status commands ──────────────────────────────────────────────────
 
@@ -1153,8 +1176,13 @@ class PopCog(commands.Cog):
             return await inter.response.send_message("❌ Administrator only.", ephemeral=True)
 
         await inter.response.defer(ephemeral=True)
+        try:
+            await self._reload_servers()
+        except Exception:
+            log.exception("[PopCog] Could not refresh servers for status post")
         for s in self.states.values():
-            await self._push_update(s)
+            if s.guild_id == inter.guild.id:
+                await self._push_update(s)
         await inter.followup.send("✅ Status embeds refreshed.", ephemeral=True)
 
     # ── Thumbnail management ──────────────────────────────────────────────────
@@ -1220,82 +1248,6 @@ class PopCog(commands.Cog):
             await inter.followup.send(msg, ephemeral=True)
         else:
             await inter.response.send_message(msg, ephemeral=True)
-
-
-class AddPopServerModal(discord.ui.Modal, title="Add Population Server"):
-    """Self-contained RCON server form for /pop-server add."""
-
-    def __init__(self, cog: PopCog, guild_id: int) -> None:
-        super().__init__()
-        self.cog = cog
-        self.guild_id = guild_id
-
-        self.server_name = discord.ui.TextInput(
-            label="Server name",
-            placeholder="Example: RAZE Main",
-            max_length=100,
-            required=True,
-        )
-        self.host = discord.ui.TextInput(
-            label="RCON host",
-            placeholder="Example: 127.0.0.1",
-            max_length=255,
-            required=True,
-        )
-        self.port = discord.ui.TextInput(
-            label="RCON port",
-            placeholder="Example: 28016",
-            max_length=5,
-            required=True,
-        )
-        self.password = discord.ui.TextInput(
-            label="RCON password",
-            style=discord.TextStyle.short,
-            max_length=255,
-            required=True,
-        )
-
-        for field in (self.server_name, self.host, self.port, self.password):
-            self.add_item(field)
-
-    async def on_submit(self, inter: discord.Interaction) -> None:
-        name = str(self.server_name.value).strip()
-        host = str(self.host.value).strip()
-        password = str(self.password.value)
-        port_text = str(self.port.value).strip()
-
-        if not name or not host or not password:
-            return await inter.response.send_message(
-                "❌ Server name, RCON host, and password are required.",
-                ephemeral=True,
-            )
-
-        if not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
-            return await inter.response.send_message(
-                "❌ RCON port must be a number from 1 to 65535.",
-                ephemeral=True,
-            )
-
-        try:
-            await self.cog._add_server(
-                guild_id=self.guild_id,
-                name=name,
-                host=host,
-                port=int(port_text),
-                password=password,
-            )
-            await self.cog._reload_servers()
-        except Exception:
-            log.exception("[PopCog] Failed to save server entered through modal")
-            return await inter.response.send_message(
-                "❌ I couldn't save that server. Check the bot logs for details.",
-                ephemeral=True,
-            )
-
-        await inter.response.send_message(
-            f"✅ **{name}** was added. Population tracking will connect shortly.",
-            ephemeral=True,
-        )
 
 
 async def setup(bot: commands.Bot) -> None:
