@@ -11,9 +11,9 @@
 #
 # Uses the SAME data model as cogs/link.py:
 #   - stdlib sqlite3 only – no aiosqlite required
-#   - player_links(guild_id, discord_id, gamer_tag, linked_at) – one IGN per
-#     user per guild, no per-server / console split
-#   - linked_user_role / admin_role read from server_roles (set by /setuproles)
+#   - player_links stores one guild link when no server is configured; existing
+#     per-server schemas are preserved and remain readable
+#   - guild-wide roles are read from guild_roles, with legacy server_roles fallback
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ import asyncio
 import os
 import sqlite3
 import sys
+import time
 from typing import Optional
 
 import discord
@@ -63,36 +64,86 @@ def _ensure_tables(con: sqlite3.Connection) -> None:
 
 
 def _get_link_sync(guild_id: int, discord_id: int):
+    con = None
     try:
         con = sqlite3.connect(DB_PATH)
         con.row_factory = sqlite3.Row
+        columns = {
+            row[1] for row in con.execute("PRAGMA table_info(player_links)").fetchall()
+        }
+        order = (
+            " ORDER BY CASE WHEN COALESCE(server_id, '')='' THEN 0 ELSE 1 END"
+            if "server_id" in columns
+            else ""
+        )
         row = con.execute(
-            "SELECT * FROM player_links WHERE guild_id=? AND discord_id=?",
+            "SELECT * FROM player_links WHERE guild_id=? AND discord_id=?"
+            + order
+            + " LIMIT 1",
             (guild_id, discord_id),
         ).fetchone()
-        con.close()
         return row
     except Exception as exc:
         print(f"[deploy_link_panel] _get_link_sync error: {exc}", file=sys.stderr)
         return None
+    finally:
+        if con is not None:
+            con.close()
 
 
 def _save_link_sync(guild_id: int, discord_id: int, gamer_tag: str) -> None:
-    import time
     con = sqlite3.connect(DB_PATH)
-    _ensure_tables(con)
-    now = int(time.time())
-    updated = con.execute(
-        "UPDATE player_links SET gamer_tag=?, linked_at=? WHERE guild_id=? AND discord_id=?",
-        (gamer_tag, now, guild_id, discord_id),
-    ).rowcount
-    if updated == 0:
+    try:
+        _ensure_tables(con)
+        columns = {
+            row[1] for row in con.execute("PRAGMA table_info(player_links)").fetchall()
+        }
+        now = int(time.time())
+
+        if "server_id" in columns:
+            existing = con.execute(
+                "SELECT server_id FROM player_links WHERE guild_id=? AND discord_id=? "
+                "ORDER BY CASE WHEN COALESCE(server_id, '')='' THEN 0 ELSE 1 END LIMIT 1",
+                (guild_id, discord_id),
+            ).fetchone()
+            if existing:
+                con.execute(
+                    "UPDATE player_links SET gamer_tag=?, linked_at=? "
+                    "WHERE guild_id=? AND discord_id=? AND server_id=?",
+                    (gamer_tag, now, guild_id, discord_id, existing[0]),
+                )
+                con.commit()
+                return
+
+            fields = ["guild_id", "server_id", "discord_id", "gamer_tag", "linked_at"]
+            values = [guild_id, "", discord_id, gamer_tag, now]
+            if "console" in columns:
+                fields.insert(2, "console")
+                values.insert(2, "PC")
+        else:
+            existing = con.execute(
+                "SELECT 1 FROM player_links WHERE guild_id=? AND discord_id=? LIMIT 1",
+                (guild_id, discord_id),
+            ).fetchone()
+            if existing:
+                con.execute(
+                    "UPDATE player_links SET gamer_tag=?, linked_at=? "
+                    "WHERE guild_id=? AND discord_id=?",
+                    (gamer_tag, now, guild_id, discord_id),
+                )
+                con.commit()
+                return
+            fields = ["guild_id", "discord_id", "gamer_tag", "linked_at"]
+            values = [guild_id, discord_id, gamer_tag, now]
+
         con.execute(
-            "INSERT INTO player_links (guild_id, discord_id, gamer_tag, linked_at) VALUES (?,?,?,?)",
-            (guild_id, discord_id, gamer_tag, now),
+            f"INSERT INTO player_links ({', '.join(fields)}) "
+            f"VALUES ({', '.join('?' for _ in fields)})",
+            values,
         )
-    con.commit()
-    con.close()
+        con.commit()
+    finally:
+        con.close()
 
 
 def _delete_link_sync(guild_id: int, discord_id: int) -> None:
@@ -107,30 +158,70 @@ def _delete_link_sync(guild_id: int, discord_id: int) -> None:
 
 
 def _get_linked_role_id_sync(guild_id: int) -> Optional[str]:
+    con = None
     try:
         con = sqlite3.connect(DB_PATH)
-        row = con.execute(
-            "SELECT linked_user_role FROM server_roles "
-            "WHERE guild_id=? AND linked_user_role IS NOT NULL LIMIT 1",
-            (guild_id,),
-        ).fetchone()
-        con.close()
-        return str(row[0]) if row and row[0] else None
+        tables = {
+            row[0]
+            for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "guild_roles" in tables:
+            row = con.execute(
+                "SELECT linked_user_role FROM guild_roles "
+                "WHERE guild_id=? AND linked_user_role IS NOT NULL",
+                (guild_id,),
+            ).fetchone()
+            if row and row[0]:
+                return str(row[0])
+        if "server_roles" in tables:
+            row = con.execute(
+                "SELECT linked_user_role FROM server_roles "
+                "WHERE guild_id=? AND linked_user_role IS NOT NULL LIMIT 1",
+                (guild_id,),
+            ).fetchone()
+            if row and row[0]:
+                return str(row[0])
+        return None
     except Exception:
         return None
+    finally:
+        if con is not None:
+            con.close()
 
 
 def _get_admin_role_ids_sync(guild_id: int) -> list:
+    con = None
     try:
         con = sqlite3.connect(DB_PATH)
-        rows = con.execute(
-            "SELECT admin_role FROM server_roles WHERE guild_id=? AND admin_role IS NOT NULL",
-            (guild_id,),
-        ).fetchall()
-        con.close()
-        return [str(r[0]) for r in rows if r[0]]
+        tables = {
+            row[0]
+            for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        role_ids = set()
+        if "guild_roles" in tables:
+            rows = con.execute(
+                "SELECT admin_role FROM guild_roles "
+                "WHERE guild_id=? AND admin_role IS NOT NULL",
+                (guild_id,),
+            ).fetchall()
+            role_ids.update(str(row[0]) for row in rows if row[0])
+        if "server_roles" in tables:
+            rows = con.execute(
+                "SELECT admin_role FROM server_roles "
+                "WHERE guild_id=? AND admin_role IS NOT NULL",
+                (guild_id,),
+            ).fetchall()
+            role_ids.update(str(row[0]) for row in rows if row[0])
+        return sorted(role_ids)
     except Exception:
         return []
+    finally:
+        if con is not None:
+            con.close()
 
 
 # ── Async wrappers ────────────────────────────────────────────────────────────
@@ -153,16 +244,28 @@ async def _is_admin(inter: discord.Interaction) -> bool:
 
 # ── Role helpers ──────────────────────────────────────────────────────────────
 
-async def _assign_linked_role(guild: discord.Guild, member: discord.Member) -> None:
+async def _assign_linked_role(guild: discord.Guild, member: discord.Member) -> bool:
     try:
         role_id = await _in_executor(_get_linked_role_id_sync, guild.id)
         if not role_id:
-            return
+            print(
+                f"[deploy_link_panel] no linked role is configured for guild {guild.id}",
+                file=sys.stderr,
+            )
+            return False
         role = guild.get_role(int(role_id))
-        if role:
+        if not role:
+            print(
+                f"[deploy_link_panel] configured linked role {role_id} no longer exists",
+                file=sys.stderr,
+            )
+            return False
+        if role not in member.roles:
             await member.add_roles(role, reason="IGN linked")
+        return True
     except Exception as exc:
         print(f"[deploy_link_panel] _assign_linked_role error: {exc}", file=sys.stderr)
+        return False
 
 
 async def _remove_linked_role(guild: discord.Guild, member: discord.Member) -> None:
@@ -267,9 +370,18 @@ class LinkModal(discord.ui.Modal, title="Link Your Account"):
 
         await inter.followup.send(embed=_success_embed(ign, inter.guild), ephemeral=True)
 
-        member = inter.guild.get_member(inter.user.id)
-        if member:
-            asyncio.get_running_loop().create_task(_assign_linked_role(inter.guild, member))
+        member = (
+            inter.user
+            if isinstance(inter.user, discord.Member)
+            else inter.guild.get_member(inter.user.id)
+        )
+        if member and not await _assign_linked_role(inter.guild, member):
+            await inter.followup.send(
+                "Your IGN was saved, but I couldn't give you the linked role. "
+                "Ask an admin to check `/setuproles`, and make sure I have "
+                "**Manage Roles** with my bot role above the linked role.",
+                ephemeral=True,
+            )
 
 
 # ── Cog ──────────────────────────────────────────────────────────────────────
