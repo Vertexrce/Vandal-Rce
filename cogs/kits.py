@@ -41,6 +41,7 @@ BRAND_COLOR   = 0xC0C0C0
 SUCCESS_COLOR = 0xC0C0C0
 ERROR_COLOR   = 0xC0C0C0
 KIT_ANNOUNCEMENT_DELAY_SECONDS = 3
+DUPLICATE_CLAIM_GRACE_MS = 30_000
 
 # ── In-game D11 quick-chat triggers ──────────────────────────────────────────
 IN_GAME_TRIGGERS: Dict[str, str] = {
@@ -1108,6 +1109,22 @@ class KitsCog(commands.Cog):
             if cooldown and cooldown["expires_at"] > now:
                 break
         if cooldown and cooldown["expires_at"] > now:
+            # The WebRCON websocket and the central RCON cog can deliver the
+            # same QuickChat a second time after the first claim has already
+            # written its cooldown. Use the persisted claim timestamp as a
+            # cross-listener guard so that duplicate cannot announce a false
+            # cooldown message in-game.
+            claimed_at = int(cooldown["claimed_at"] or 0)
+            if (
+                claimed_at
+                and 0 <= now - claimed_at < DUPLICATE_CLAIM_GRACE_MS
+            ):
+                log.info(
+                    "[Kits] Ignoring duplicate trigger for %s/%s immediately after a successful claim",
+                    gamertag,
+                    kit_name,
+                )
+                return
             remaining = cooldown["expires_at"] - now
             time_str = _fmt_remaining(remaining)
             await self._send_denial_log_once(
