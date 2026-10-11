@@ -2,11 +2,11 @@
 # cogs/server_setup.py
 # Admin setup commands — Ascend Bot.
 #
-# /setuproles    — Set permission roles per game server (admin, linked, console, vip)
+# /setuproles    — Set guild-wide permission roles (admin, linked, console, vip)
 # /setupchannels — Assign log/notification channels per game server
 #
 # Uses stdlib sqlite3 only — no aiosqlite required.
-# Server autocomplete pulls from game_servers table (managed by game_servers.py cog).
+# Log-channel server autocomplete pulls from the connected game_servers table.
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ EMBED_COLOR_ERR = 0xFF0000
 def _db_init() -> None:
     con = sqlite3.connect(DB_PATH)
 
-    # Per-server roles
+    # Keep the old per-server table intact for existing data.
     con.execute("""
         CREATE TABLE IF NOT EXISTS server_roles (
             guild_id            INTEGER NOT NULL,
@@ -44,6 +44,17 @@ def _db_init() -> None:
             console_access_role TEXT,
             vip_role            TEXT,
             PRIMARY KEY (guild_id, server_id)
+        )
+    """)
+
+    # Role configuration is guild-wide and does not require a game server.
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS guild_roles (
+            guild_id            INTEGER PRIMARY KEY,
+            admin_role          TEXT,
+            linked_user_role    TEXT,
+            console_access_role TEXT,
+            vip_role            TEXT
         )
     """)
 
@@ -133,6 +144,41 @@ def _upsert_roles_sync(guild_id: int, server_id: str, updates: dict) -> None:
     con.close()
 
 
+def _upsert_guild_roles_sync(guild_id: int, updates: dict) -> None:
+    cols = ", ".join(updates.keys())
+    placeholders = ", ".join("?" for _ in updates)
+    update_clause = ", ".join(f"{k}=excluded.{k}" for k in updates)
+    con = sqlite3.connect(DB_PATH)
+    con.execute(
+        f"""INSERT INTO guild_roles (guild_id, {cols})
+            VALUES (?, {placeholders})
+            ON CONFLICT(guild_id) DO UPDATE SET {update_clause}""",
+        [guild_id] + list(updates.values()),
+    )
+    con.commit()
+    con.close()
+
+
+def _get_guild_role_sync(guild_id: int, role_key: str) -> Optional[str]:
+    allowed = {
+        "admin_role",
+        "linked_user_role",
+        "console_access_role",
+        "vip_role",
+    }
+    if role_key not in allowed:
+        raise ValueError(f"Unknown role key: {role_key}")
+    con = sqlite3.connect(DB_PATH)
+    try:
+        row = con.execute(
+            f"SELECT {role_key} FROM guild_roles WHERE guild_id=?",
+            (guild_id,),
+        ).fetchone()
+        return row[0] if row else None
+    finally:
+        con.close()
+
+
 def _upsert_channels_sync(guild_id: int, server_id: str, updates: dict) -> None:
     cols = ", ".join(updates.keys())
     placeholders = ", ".join("?" for _ in updates)
@@ -162,10 +208,41 @@ async def _upsert_roles(guild_id: int, server_id: str, updates: dict) -> None:
     )
 
 
+async def _upsert_guild_roles(guild_id: int, updates: dict) -> None:
+    await asyncio.get_running_loop().run_in_executor(
+        None, _upsert_guild_roles_sync, guild_id, updates
+    )
+
+
+async def _get_guild_role(guild_id: int, role_key: str) -> Optional[str]:
+    return await asyncio.get_running_loop().run_in_executor(
+        None, _get_guild_role_sync, guild_id, role_key
+    )
+
+
 async def _upsert_channels(guild_id: int, server_id: str, updates: dict) -> None:
     await asyncio.get_running_loop().run_in_executor(
         None, _upsert_channels_sync, guild_id, server_id, updates
     )
+
+
+async def assign_linked_user_role(member: discord.Member) -> bool:
+    """Give a newly linked member the guild-wide linked role, if configured.
+
+    The linking cog can call this after its account record has been committed.
+    It deliberately does not depend on any game server being registered.
+    """
+    role_id = await _get_guild_role(member.guild.id, "linked_user_role")
+    if not role_id:
+        return False
+
+    role = member.guild.get_role(int(role_id))
+    if role is None:
+        return False
+
+    if role not in member.roles:
+        await member.add_roles(role, reason="Player linked their game account")
+    return True
 
 
 # ── Autocomplete — reads game_servers table owned by game_servers.py ──────────
@@ -217,20 +294,17 @@ class ServerSetupCog(commands.Cog):
 
     @app_commands.command(
         name="setuproles",
-        description="Set permission roles for a game server (admin only)",
+        description="Set this server's permission roles (admin only)",
     )
     @app_commands.describe(
-        server="The game server to configure",
         admin_role="Admin role — required to use admin commands",
         linked_user_role="Role given to users after they link their IGN",
         console_access_role="Role that can use RCON console commands",
         vip_role="VIP role for this server",
     )
-    @app_commands.autocomplete(server=_server_autocomplete)
     async def setuproles(
         self,
         inter: discord.Interaction,
-        server: str,
         admin_role: discord.Role | None = None,
         linked_user_role: discord.Role | None = None,
         console_access_role: discord.Role | None = None,
@@ -264,15 +338,7 @@ class ServerSetupCog(commands.Cog):
 
         await inter.response.defer()
 
-        row = await _get_server(inter.guild.id, server)
-        if not row:
-            return await inter.followup.send(
-                embed=_err("Setup Roles — Server Not Found",
-                           f'No game server named **"{server}"** found.\n\nAdd one with **/game-server add**.',
-                           inter.guild),
-            )
-
-        await _upsert_roles(inter.guild.id, row["server_id"], updates)
+        await _upsert_guild_roles(inter.guild.id, updates)
 
         labels = {
             "admin_role":          "Admin",
@@ -281,7 +347,7 @@ class ServerSetupCog(commands.Cog):
             "vip_role":            "VIP",
         }
         lines = [f"**{labels[k]}:** {provided[k].mention}" for k in updates]
-        e = _ok("Roles Updated", f"Roles configured for **{server}**!", inter.guild)
+        e = _ok("Roles Updated", "Guild-wide roles have been saved.", inter.guild)
         e.add_field(name="Roles Set", value="\n".join(lines), inline=False)
         await inter.followup.send(embed=e)
 
@@ -355,7 +421,8 @@ class ServerSetupCog(commands.Cog):
         if not row:
             return await inter.followup.send(
                 embed=_err("Setup Channels — Server Not Found",
-                           f'No game server named **"{server}"** found.\n\nAdd one with **/game-server add**.',
+                           f'No connected game server named **"{server}"** was found.\n\n'
+                           "Add one with **/pop-server add** first.",
                            inter.guild),
             )
 
