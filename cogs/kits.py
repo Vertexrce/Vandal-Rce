@@ -369,12 +369,69 @@ async def get_discord_id_for_gamertag(guild_id: int, gamertag: str) -> Optional[
 async def get_log_channel(guild_id: int, server_id: str) -> Optional[str]:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        cur = await db.execute(
-            "SELECT channel_id FROM kit_log_channels WHERE guild_id=? AND server_id=? LIMIT 1",
-            (guild_id, server_id),
+        # /setupchannels stores the selected AutoKit channel here.
+        try:
+            cur = await db.execute(
+                "SELECT autokit_channel FROM server_channels "
+                "WHERE guild_id=? AND server_id=? LIMIT 1",
+                (guild_id, server_id),
+            )
+            row = await cur.fetchone()
+            if row and row["autokit_channel"]:
+                return str(row["autokit_channel"])
+        except aiosqlite.OperationalError:
+            # Keep support for databases where server_setup has not created
+            # server_channels yet.
+            pass
+
+        # Backward compatibility with the kits cog's older channel table.
+        try:
+            cur = await db.execute(
+                "SELECT channel_id FROM kit_log_channels "
+                "WHERE guild_id=? AND server_id=? LIMIT 1",
+                (guild_id, server_id),
+            )
+            row = await cur.fetchone()
+            return str(row["channel_id"]) if row and row["channel_id"] else None
+        except aiosqlite.OperationalError:
+            return None
+
+
+async def send_kit_log(
+    guild: discord.Guild,
+    server_id: str,
+    title: str,
+    description: str,
+    color: int = BRAND_COLOR,
+) -> bool:
+    """Post one kit claim outcome to the configured AutoKit log channel."""
+    channel_id = None
+    try:
+        channel_id = await get_log_channel(guild.id, server_id)
+        if not channel_id:
+            return False
+        parsed_channel_id = int(channel_id)
+        channel = guild.get_channel(parsed_channel_id)
+        if channel is None:
+            channel = await guild.fetch_channel(parsed_channel_id)
+        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+            log.warning("[Kits] AutoKit log channel %s is not a text channel", channel_id)
+            return False
+
+        embed = discord.Embed(
+            title=title,
+            description=description,
+            color=color,
+            timestamp=discord.utils.utcnow(),
         )
-        row = await cur.fetchone()
-    return row["channel_id"] if row else None
+        await channel.send(
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return True
+    except Exception as exc:
+        log.warning("[Kits] Could not post AutoKit log in channel %s: %s", channel_id, exc)
+        return False
 
 
 # ── RCON helper ───────────────────────────────────────────────────────────────
@@ -921,13 +978,34 @@ class KitsCog(commands.Cog):
         if kit_row["vip_only"] and member is not None:
             vip_role = discord.utils.get(guild.roles, name="VIP")
             if not vip_role or vip_role not in member.roles:
+                await send_kit_log(
+                    guild,
+                    server_id,
+                    "Kit Claim Denied — Role Required",
+                    f"**{gamertag}** tried to claim **{kit_name}** but does not have "
+                    "the required **VIP** role.",
+                    ERROR_COLOR,
+                )
                 return
         if kit_row["custom_role_id"] and member is not None:
             try:
                 required_role = guild.get_role(int(kit_row["custom_role_id"]))
             except (TypeError, ValueError):
                 required_role = None
-            if required_role and required_role not in member.roles:
+            if required_role is None or required_role not in member.roles:
+                requirement = (
+                    f"the **{required_role.name}** role"
+                    if required_role is not None
+                    else "the configured role (which no longer exists)"
+                )
+                await send_kit_log(
+                    guild,
+                    server_id,
+                    "Kit Claim Denied — Role Required",
+                    f"**{gamertag}** tried to claim **{kit_name}** but does not have "
+                    f"{requirement}.",
+                    ERROR_COLOR,
+                )
                 return
         now = int(time.time() * 1000)
         # Link-optional triggers still need an isolated cooldown key. Using
@@ -946,6 +1024,14 @@ class KitsCog(commands.Cog):
         if cooldown and cooldown["expires_at"] > now:
             remaining = cooldown["expires_at"] - now
             time_str = _fmt_remaining(remaining)
+            await send_kit_log(
+                guild,
+                server_id,
+                "Kit Claim Denied — Cooldown",
+                f"**{gamertag}** tried to claim **{kit_name}** but is still on cooldown "
+                f"for **{time_str}**.",
+                ERROR_COLOR,
+            )
             # Keep this wording identical to the /kits claim cooldown
             # announcement so players receive the same feedback either way.
             try:
@@ -976,14 +1062,14 @@ class KitsCog(commands.Cog):
             await _rcon(self.bot, server_id, f'global.say <color=red>[KITS]</color> <b>{gamertag}</b> claimed <b>{kit_name}</b>')
         except Exception:
             pass
-        channel_id = await get_log_channel(guild_id, server_id)
-        if channel_id:
-            channel = guild.get_channel(int(channel_id))
-            if channel:
-                try:
-                    await channel.send(embed=ok_embed("In-game Kit Claimed", f"**{gamertag}** claimed **{kit_name}** using **{kit_row['trigger_name']}**."))
-                except Exception:
-                    pass
+        await send_kit_log(
+            guild,
+            server_id,
+            "Kit Claimed",
+            f"**{gamertag}** claimed **{kit_name}** using "
+            f"**{kit_row['trigger_name'] or 'an in-game trigger'}**.",
+            SUCCESS_COLOR,
+        )
         log.info("[Kits] In-game trigger gave %s to %s on %s", kit_name, gamertag, server_row["name"])
 
     @commands.Cog.listener()
@@ -1216,16 +1302,44 @@ class KitsCog(commands.Cog):
         if kit_row["vip_only"]:
             vip_role = discord.utils.get(inter.guild.roles, name="VIP")
             if not vip_role or vip_role not in inter.user.roles:
+                await send_kit_log(
+                    inter.guild,
+                    server_id,
+                    "Kit Claim Denied — Role Required",
+                    f"{inter.user.mention} tried to claim **{kit}** but does not have "
+                    "the required **VIP** role.",
+                    ERROR_COLOR,
+                )
                 return await inter.followup.send(embed=_e(
                     "Kits - Claim", f"You need **VIP** to claim the **{kit}** kit."
                 ))
 
         # Custom role check
         if kit_row["custom_role_id"]:
-            req_role = inter.guild.get_role(int(kit_row["custom_role_id"]))
-            if req_role and req_role not in inter.user.roles:
+            try:
+                req_role = inter.guild.get_role(int(kit_row["custom_role_id"]))
+            except (TypeError, ValueError):
+                req_role = None
+            if req_role is None or req_role not in inter.user.roles:
+                required_name = (
+                    req_role.name if req_role is not None
+                    else "the configured role (which no longer exists)"
+                )
+                await send_kit_log(
+                    inter.guild,
+                    server_id,
+                    "Kit Claim Denied — Role Required",
+                    f"{inter.user.mention} tried to claim **{kit}** but does not have "
+                    f"**{required_name}**.",
+                    ERROR_COLOR,
+                )
                 return await inter.followup.send(embed=_e(
-                    "Kits - Claim", f"You need the **{req_role.name}** role to claim the **{kit}** kit."
+                    "Kits - Claim",
+                    (
+                        f"You need the **{req_role.name}** role to claim the **{kit}** kit."
+                        if req_role is not None
+                        else f"The role configured for **{kit}** no longer exists. Ask an admin to reconfigure it."
+                    ),
                 ))
 
         # A Discord claim always needs a gamertag because RCON's
@@ -1259,6 +1373,14 @@ class KitsCog(commands.Cog):
         if cd_row and cd_row["expires_at"] > now:
             remaining  = cd_row["expires_at"] - now
             time_str   = _fmt_remaining(remaining)
+            await send_kit_log(
+                inter.guild,
+                server_id,
+                "Kit Claim Denied — Cooldown",
+                f"{inter.user.mention} tried to claim **{kit}** as **{gamertag}**, "
+                f"but is still on cooldown for **{time_str}**.",
+                ERROR_COLOR,
+            )
             cooldown_announce = (
                 f'global.say <color=red>[KITS]</color> <b>{gamertag}</b>, '
                 f'you are on cooldown for: {time_str} before you can claim <b>{kit}</b>'
@@ -1305,19 +1427,14 @@ class KitsCog(commands.Cog):
             f'You have successfully claimed the **{kit}** kit on **{server}**!\n\nCooldown: {cd_s}',
         ))
 
-        # Log channel
-        log_chan_id = await get_log_channel(inter.guild.id, server_id)
-        if log_chan_id:
-            chan = inter.guild.get_channel(int(log_chan_id))
-            if chan:
-                try:
-                    le = discord.Embed(title="Kit Claimed", color=SUCCESS_COLOR)
-                    le.description = f"**{gamertag}** claimed kit: **{kit}**"
-                    le.add_field(name="Discord User", value=inter.user.mention, inline=True)
-                    le.add_field(name="Server",       value=server,             inline=True)
-                    await chan.send(embed=le)
-                except Exception:
-                    pass
+        await send_kit_log(
+            inter.guild,
+            server_id,
+            "Kit Claimed",
+            f"{inter.user.mention} (**{gamertag}**) claimed kit **{kit}** "
+            f"on **{server}**.",
+            SUCCESS_COLOR,
+        )
 
         log.info("[Kits] %s claimed %s on %s", gamertag, kit, server)
 

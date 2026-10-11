@@ -75,7 +75,7 @@ def _db_init() -> None:
             PRIMARY KEY (guild_id, server_id)
         )
     """)
-    for col in ("admin_logs_channel", "spawn_logs_channel"):
+    for col in ("autokit_channel", "admin_logs_channel", "spawn_logs_channel"):
         try:
             con.execute(f"ALTER TABLE server_channels ADD COLUMN {col} TEXT")
         except Exception:
