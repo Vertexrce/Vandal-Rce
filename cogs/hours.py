@@ -1,7 +1,7 @@
 """Public Rust Console Edition playtime lookup.
 
-PS Playtime supplies PlayStation generation-specific hours. Xbox requests return
-an Xbox profile link only; this cog does not query an Xbox playtime source.
+PS Playtime supplies PlayStation generation-specific hours. Rust Guard's public
+Hour Checker supplies Xbox playtime. Both providers are cached and rate-limited.
 """
 
 from __future__ import annotations
@@ -18,10 +18,17 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+RUSTGUARD_BASE_URL = "https://rust-guard.net"
+HOURS_PAGE_URL = f"{RUSTGUARD_BASE_URL}/tools/hour-checker"
+LOOKUP_URL = f"{RUSTGUARD_BASE_URL}/includes/ajax/"
 PSPLAYTIME_URL = "https://psplaytime.com/dashboard"
 PSN_PROFILE_BASE_URL = "https://psnprofiles.com"
 XBOX_PROFILE_BASE_URL = "https://www.xbox.com/en-GB/play/user"
 PSPLAYTIME_USER_AGENT = "RustConsoleHoursDiscordBot/1.0"
+USER_AGENT = (
+    "Mozilla/5.0 (compatible; StormPopulationHours/1.0; "
+    "+https://rust-guard.net/tools/hour-checker)"
+)
 LOOKUP_TIMEOUT = aiohttp.ClientTimeout(total=20)
 USER_COOLDOWN_SECONDS = 12
 CACHE_TTL_SECONDS = 300
@@ -32,6 +39,21 @@ _cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 _last_user_lookup: dict[int, float] = {}
 _lookup_lock = asyncio.Lock()
 _next_provider_request_at = 0.0
+
+
+class _MetaTokenParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.tokens: dict[str, str] = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "meta":
+            return
+        values = dict(attrs)
+        name = values.get("name")
+        content = values.get("content")
+        if name in {"csrf-token", "request-token"} and content:
+            self.tokens[name] = content
 
 
 class _PSPlaytimeParser(HTMLParser):
@@ -101,6 +123,10 @@ class NoRustPlaytime(Exception):
     """The public PSN lookup did not return Rust Console Edition playtime."""
 
 
+class ProfileNotFound(Exception):
+    """The public Xbox lookup did not find a profile for the gamertag."""
+
+
 class ProviderUnavailable(Exception):
     """The external hour-checker could not be reached or did not return data."""
 
@@ -142,6 +168,80 @@ def _ps4_minutes(playtime: dict[str, Any]) -> int | None:
     ):
         return total - ps5
     return ps4
+
+
+async def _fetch_rust_guard_profile(
+    session: aiohttp.ClientSession,
+    gamertag: str,
+    platform: str,
+) -> dict[str, Any]:
+    """Fetch Xbox hours through Rust Guard's public Hour Checker page endpoint."""
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/json",
+    }
+    async with session.get(HOURS_PAGE_URL, headers=headers) as page:
+        if page.status != 200:
+            raise ProviderUnavailable(
+                f"Hour Checker page returned HTTP {page.status}."
+            )
+        parser = _MetaTokenParser()
+        parser.feed(await page.text())
+
+    csrf = parser.tokens.get("csrf-token")
+    request_token = parser.tokens.get("request-token")
+    if not csrf or not request_token:
+        raise ProviderUnavailable(
+            "Hour Checker did not provide the required lookup tokens."
+        )
+
+    lookup_headers = {
+        **headers,
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "X-CSRF-Token": csrf,
+        "X-Request-Token": request_token,
+        "X-Requested-With": "XMLHttpRequest",
+        "Origin": RUSTGUARD_BASE_URL,
+        "Referer": HOURS_PAGE_URL,
+        "Sec-Fetch-Site": "same-origin",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Dest": "empty",
+    }
+    async with session.get(
+        LOOKUP_URL,
+        params={
+            "action": "test",
+            "gamertag": gamertag,
+            "platform": platform,
+        },
+        headers=lookup_headers,
+    ) as response:
+        if response.status == 429:
+            raise ProviderUnavailable(
+                "The public hour checker is rate-limiting lookups. Try again later."
+            )
+        if response.status != 200:
+            raise ProviderUnavailable(
+                f"Hour Checker lookup returned HTTP {response.status}."
+            )
+        try:
+            payload = await response.json(content_type=None)
+        except (aiohttp.ContentTypeError, ValueError) as exc:
+            raise ProviderUnavailable(
+                "Hour Checker returned an unreadable response."
+            ) from exc
+
+    if payload is None or (isinstance(payload, dict) and not payload.get("onlineId")):
+        raise ProfileNotFound
+    if not isinstance(payload, dict):
+        raise ProviderUnavailable("Hour Checker returned an unexpected response.")
+
+    playtime = payload.get("playtime")
+    return {
+        "onlineId": str(payload["onlineId"]),
+        "avatarUrl": payload.get("avatarUrl"),
+        "playtime": playtime if isinstance(playtime, dict) else {},
+    }
 
 
 async def _fetch_psplaytime_profile(
@@ -211,11 +311,12 @@ async def _fetch_psplaytime_profile(
     }
 
 
-async def _fetch_profile(gamertag: str) -> dict[str, Any]:
-    """Fetch PlayStation playtime from PS Playtime."""
+async def _fetch_profile(gamertag: str, platform: str) -> dict[str, Any]:
+    """Fetch PlayStation or Xbox playtime from its public lookup provider."""
     global _next_provider_request_at
 
-    key = ("psn", gamertag)
+    cache_name = gamertag if platform == "psn" else gamertag.casefold()
+    key = (platform, cache_name)
     now = time.monotonic()
     cached = _cache.get(key)
     if cached and now - cached[0] < CACHE_TTL_SECONDS:
@@ -237,9 +338,17 @@ async def _fetch_profile(gamertag: str) -> dict[str, Any]:
 
         try:
             async with aiohttp.ClientSession(timeout=LOOKUP_TIMEOUT) as session:
-                result = await _fetch_psplaytime_profile(session, gamertag)
+                if platform == "psn":
+                    result = await _fetch_psplaytime_profile(session, gamertag)
+                else:
+                    result = await _fetch_rust_guard_profile(
+                        session,
+                        gamertag,
+                        platform,
+                    )
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            raise ProviderUnavailable("Could not reach PS Playtime.") from exc
+            provider = "PS Playtime" if platform == "psn" else "Rust Guard"
+            raise ProviderUnavailable(f"Could not reach {provider}.") from exc
 
     _cache[key] = (time.monotonic(), result)
     if len(_cache) > 256:
@@ -265,6 +374,7 @@ def _profile_url(platform: str, online_id: str) -> str:
 
 def _make_embed(
     result: dict[str, Any],
+    platform: str,
     requested_by: discord.abc.User,
 ) -> tuple[discord.Embed, discord.ui.View]:
     online_id = discord.utils.escape_markdown(str(result["onlineId"]))[:100]
@@ -272,11 +382,12 @@ def _make_embed(
     if not isinstance(playtime, dict):
         playtime = {}
 
+    platform_name = "PlayStation" if platform == "psn" else "Xbox"
     embed = discord.Embed(
         title="⌚ Rust Console Hours",
-        description=f"**{online_id}** · PlayStation",
+        description=f"**{online_id}** · {platform_name}",
         color=0x168BEA,
-        url=_profile_url("psn", str(result["onlineId"])),
+        url=_profile_url(platform, str(result["onlineId"])),
     )
 
     avatar = _safe_avatar(result.get("avatarUrl"))
@@ -284,28 +395,39 @@ def _make_embed(
         embed.set_thumbnail(url=avatar)
 
     embed.add_field(name="Total Played", value=_format_total(playtime.get("total")), inline=False)
-    embed.add_field(
-        name="Old Gen · PS4",
-        value=_format_duration(_ps4_minutes(playtime)),
-        inline=True,
-    )
-    embed.add_field(
-        name="New Gen · PS5",
-        value=_format_duration(playtime.get("ps5")),
-        inline=True,
-    )
+    if platform == "psn":
+        embed.add_field(
+            name="Old Gen · PS4",
+            value=_format_duration(_ps4_minutes(playtime)),
+            inline=True,
+        )
+        embed.add_field(
+            name="New Gen · PS5",
+            value=_format_duration(playtime.get("ps5")),
+            inline=True,
+        )
+    else:
+        embed.add_field(
+            name="Generation breakdown",
+            value=(
+                "The lookup source does not provide a separate Xbox One vs. "
+                "Xbox Series X|S split."
+            ),
+            inline=False,
+        )
 
+    data_source = "PS Playtime" if platform == "psn" else "Rust Guard Hour Checker"
     embed.set_footer(
-        text=f"Requested by {requested_by.display_name} · Data via PS Playtime"
+        text=f"Requested by {requested_by.display_name} · Data via {data_source}"
     )
     embed.timestamp = discord.utils.utcnow()
 
     view = discord.ui.View()
     view.add_item(
         discord.ui.Button(
-            label="PlayStation profile",
+            label=f"{platform_name} profile",
             style=discord.ButtonStyle.link,
-            url=_profile_url("psn", str(result["onlineId"])),
+            url=_profile_url(platform, str(result["onlineId"])),
         )
     )
     return embed, view
@@ -347,13 +469,6 @@ class HoursCog(commands.Cog):
             )
             return
 
-        if platform.value == "xbox":
-            profile_url = _profile_url("xbox", tag)
-            await interaction.response.send_message(
-                f"Xbox profile: <{profile_url}>"
-            )
-            return
-
         now = time.monotonic()
         previous = _last_user_lookup.get(interaction.user.id)
         if previous is not None and now - previous < USER_COOLDOWN_SECONDS:
@@ -372,11 +487,18 @@ class HoursCog(commands.Cog):
 
         await interaction.response.defer(thinking=True)
         try:
-            result = await _fetch_profile(tag)
+            result = await _fetch_profile(tag, platform.value)
         except NoRustPlaytime:
             await interaction.followup.send(
                 f"Player **{tag}**'s profile is private or public Rust Console "
                 "hours aren't available. Check the account's gaming activity settings.",
+                ephemeral=True,
+            )
+            return
+        except ProfileNotFound:
+            await interaction.followup.send(
+                f"Player **{tag}**'s profile couldn't be found. "
+                "Double-check the username and profile visibility.",
                 ephemeral=True,
             )
             return
@@ -387,7 +509,7 @@ class HoursCog(commands.Cog):
             )
             return
 
-        embed, view = _make_embed(result, interaction.user)
+        embed, view = _make_embed(result, platform.value, interaction.user)
         # Intentionally public, matching the requested server-wide checker.
         await interaction.followup.send(embed=embed, view=view)
 
