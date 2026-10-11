@@ -87,6 +87,16 @@ def _format_total(value: Any) -> str:
     return f"{minutes / 60:,.1f} hours\n{minutes:,} minutes played"
 
 
+def _ps4_minutes(playtime: dict[str, Any]) -> int | None:
+    """Use the explicit PS4 value, or derive it when total includes more than PS5."""
+    ps4 = _minutes(playtime.get("ps4"))
+    total = _minutes(playtime.get("total"))
+    ps5 = _minutes(playtime.get("ps5"))
+    if (ps4 is None or ps4 == 0) and total is not None and ps5 is not None and total > ps5:
+        return total - ps5
+    return ps4
+
+
 async def _fetch_profile(gamertag: str, platform: str) -> dict[str, Any]:
     """Use the same public lookup request as Rust Guard's Hour Checker page."""
     global _next_provider_request_at
@@ -233,7 +243,7 @@ def _make_embed(
     if platform == "psn":
         embed.add_field(
             name="Old Gen · PS4",
-            value=_format_duration(playtime.get("ps4")),
+            value=_format_duration(_ps4_minutes(playtime)),
             inline=True,
         )
         embed.add_field(
@@ -241,22 +251,12 @@ def _make_embed(
             value=_format_duration(playtime.get("ps5")),
             inline=True,
         )
-        embed.add_field(
-            name="Main / PTB",
-            value=(
-                f"Main: {_format_duration(playtime.get('main'))}\n"
-                f"PTB: {_format_duration(playtime.get('ptb'))}"
-            ),
-            inline=False,
-        )
     else:
-        embed.add_field(name="Main", value=_format_duration(playtime.get("main")), inline=True)
-        embed.add_field(name="PTB", value=_format_duration(playtime.get("ptb")), inline=True)
         embed.add_field(
             name="Generation breakdown",
             value=(
-                "The lookup source reports Xbox Main/PTB hours, but does not provide "
-                "a separate Xbox One vs. Xbox Series X|S split."
+                "The lookup source does not provide a separate Xbox One vs. "
+                "Xbox Series X|S split."
             ),
             inline=False,
         )
