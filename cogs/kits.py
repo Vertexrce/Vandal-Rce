@@ -643,6 +643,48 @@ class KitsCog(commands.Cog):
         self.bot = bot
         self._rcon_listener_tasks: Dict[str, asyncio.Task] = {}
         self._claims_in_flight: set = set()
+        self._recent_trigger_events: Dict[tuple, float] = {}
+        self._denial_log_sent: Dict[tuple, float] = {}
+
+    async def _send_denial_log_once(
+        self,
+        guild: discord.Guild,
+        server_id: str,
+        kit_name: str,
+        identity: str,
+        reason: str,
+        title: str,
+        description: str,
+        suppress_seconds: int = 300,
+    ) -> bool:
+        """Avoid flooding the AutoKit channel with repeated denial logs."""
+        now = asyncio.get_running_loop().time()
+        key = (
+            guild.id,
+            str(server_id),
+            str(kit_name).casefold(),
+            str(identity).casefold(),
+            reason,
+        )
+        last_sent = self._denial_log_sent.get(key)
+        if last_sent is not None and now - last_sent < suppress_seconds:
+            return False
+
+        self._denial_log_sent[key] = now
+        if len(self._denial_log_sent) > 2048:
+            cutoff = now - 86400
+            self._denial_log_sent = {
+                old_key: sent_at
+                for old_key, sent_at in self._denial_log_sent.items()
+                if sent_at >= cutoff
+            }
+
+        sent = await send_kit_log(
+            guild, server_id, title, description, ERROR_COLOR
+        )
+        if not sent and self._denial_log_sent.get(key) == now:
+            self._denial_log_sent.pop(key, None)
+        return sent
 
     async def cog_load(self) -> None:
         # The older implementation only exposed on_rcon_line and assumed
@@ -930,8 +972,20 @@ class KitsCog(commands.Cog):
             str(kit_row["kit_name"]).casefold(),
             gamertag.casefold(),
         )
+        now = asyncio.get_running_loop().time()
+        last_seen = self._recent_trigger_events.get(claim_key)
+        if last_seen is not None and now - last_seen < 15:
+            return
         if claim_key in self._claims_in_flight:
             return
+        self._recent_trigger_events[claim_key] = now
+        if len(self._recent_trigger_events) > 2048:
+            cutoff = now - 300
+            self._recent_trigger_events = {
+                old_key: seen_at
+                for old_key, seen_at in self._recent_trigger_events.items()
+                if seen_at >= cutoff
+            }
         self._claims_in_flight.add(claim_key)
         try:
             await self._claim_from_ingame_trigger_unlocked(
@@ -978,13 +1032,16 @@ class KitsCog(commands.Cog):
         if kit_row["vip_only"] and member is not None:
             vip_role = discord.utils.get(guild.roles, name="VIP")
             if not vip_role or vip_role not in member.roles:
-                await send_kit_log(
+                await self._send_denial_log_once(
                     guild,
                     server_id,
+                    kit_name,
+                    str(member.id),
+                    "vip-role-required",
                     "Kit Claim Denied — Role Required",
                     f"**{gamertag}** tried to claim **{kit_name}** but does not have "
                     "the required **VIP** role.",
-                    ERROR_COLOR,
+                    suppress_seconds=300,
                 )
                 return
         if kit_row["custom_role_id"] and member is not None:
@@ -998,13 +1055,16 @@ class KitsCog(commands.Cog):
                     if required_role is not None
                     else "the configured role (which no longer exists)"
                 )
-                await send_kit_log(
+                await self._send_denial_log_once(
                     guild,
                     server_id,
+                    kit_name,
+                    str(member.id),
+                    "custom-role-required",
                     "Kit Claim Denied — Role Required",
                     f"**{gamertag}** tried to claim **{kit_name}** but does not have "
                     f"{requirement}.",
-                    ERROR_COLOR,
+                    suppress_seconds=300,
                 )
                 return
         now = int(time.time() * 1000)
@@ -1024,13 +1084,19 @@ class KitsCog(commands.Cog):
         if cooldown and cooldown["expires_at"] > now:
             remaining = cooldown["expires_at"] - now
             time_str = _fmt_remaining(remaining)
-            await send_kit_log(
+            await self._send_denial_log_once(
                 guild,
                 server_id,
+                kit_name,
+                str(discord_id or gamertag),
+                "cooldown",
                 "Kit Claim Denied — Cooldown",
                 f"**{gamertag}** tried to claim **{kit_name}** but is still on cooldown "
                 f"for **{time_str}**.",
-                ERROR_COLOR,
+                suppress_seconds=max(
+                    60,
+                    min(86400, int(kit_row["cooldown_minutes"]) * 60),
+                ),
             )
             # Keep this wording identical to the /kits claim cooldown
             # announcement so players receive the same feedback either way.
@@ -1302,13 +1368,16 @@ class KitsCog(commands.Cog):
         if kit_row["vip_only"]:
             vip_role = discord.utils.get(inter.guild.roles, name="VIP")
             if not vip_role or vip_role not in inter.user.roles:
-                await send_kit_log(
+                await self._send_denial_log_once(
                     inter.guild,
                     server_id,
+                    kit,
+                    str(inter.user.id),
+                    "vip-role-required",
                     "Kit Claim Denied — Role Required",
                     f"{inter.user.mention} tried to claim **{kit}** but does not have "
                     "the required **VIP** role.",
-                    ERROR_COLOR,
+                    suppress_seconds=300,
                 )
                 return await inter.followup.send(embed=_e(
                     "Kits - Claim", f"You need **VIP** to claim the **{kit}** kit."
@@ -1325,13 +1394,16 @@ class KitsCog(commands.Cog):
                     req_role.name if req_role is not None
                     else "the configured role (which no longer exists)"
                 )
-                await send_kit_log(
+                await self._send_denial_log_once(
                     inter.guild,
                     server_id,
+                    kit,
+                    str(inter.user.id),
+                    "custom-role-required",
                     "Kit Claim Denied — Role Required",
                     f"{inter.user.mention} tried to claim **{kit}** but does not have "
                     f"**{required_name}**.",
-                    ERROR_COLOR,
+                    suppress_seconds=300,
                 )
                 return await inter.followup.send(embed=_e(
                     "Kits - Claim",
@@ -1373,13 +1445,16 @@ class KitsCog(commands.Cog):
         if cd_row and cd_row["expires_at"] > now:
             remaining  = cd_row["expires_at"] - now
             time_str   = _fmt_remaining(remaining)
-            await send_kit_log(
+            await self._send_denial_log_once(
                 inter.guild,
                 server_id,
+                kit,
+                str(inter.user.id),
+                "cooldown",
                 "Kit Claim Denied — Cooldown",
                 f"{inter.user.mention} tried to claim **{kit}** as **{gamertag}**, "
                 f"but is still on cooldown for **{time_str}**.",
-                ERROR_COLOR,
+                suppress_seconds=max(60, min(86400, int(remaining / 1000))),
             )
             cooldown_announce = (
                 f'global.say <color=red>[KITS]</color> <b>{gamertag}</b>, '
