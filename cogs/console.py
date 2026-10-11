@@ -95,7 +95,7 @@ async def _check_access_prefix(ctx: commands.Context, server_id: str) -> tuple[b
 
 # ── RCON send ─────────────────────────────────────────────────────────────────
 
-async def _rcon_send(host: str, port: int, password: str, command: str, timeout: float = 15.0) -> str:
+async def _rcon_send(host: str, port: int, password: str, command: str, timeout: float = 6.0) -> str:
     try:
         import websockets as _ws
     except ImportError:
@@ -114,11 +114,20 @@ async def _rcon_send(host: str, port: int, password: str, command: str, timeout:
     for url in candidates:
         try:
             async with asyncio.timeout(timeout):
-                async with _ws.connect(url, open_timeout=8, close_timeout=4, ping_interval=None) as ws:
+                async with _ws.connect(
+                    url,
+                    open_timeout=4,
+                    close_timeout=0.5,
+                    ping_interval=None,
+                ) as ws:
                     payload = {"Identifier": 1, "Message": command, "Name": "WebRcon"}
                     await ws.send(json.dumps(payload))
                     try:
-                        raw  = await asyncio.wait_for(ws.recv(), timeout=8.0)
+                        # Many Rust RCON commands do not return a response.
+                        # Waiting eight seconds for one makes a successful
+                        # command feel stalled, so keep only a short window
+                        # for commands that do respond immediately.
+                        raw  = await asyncio.wait_for(ws.recv(), timeout=1.0)
                         data = json.loads(raw)
                         return data.get("Message", "Command sent.")
                     except asyncio.TimeoutError:
