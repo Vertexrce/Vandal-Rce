@@ -40,6 +40,7 @@ log = logging.getLogger("kits")
 BRAND_COLOR   = 0xC0C0C0
 SUCCESS_COLOR = 0xC0C0C0
 ERROR_COLOR   = 0xC0C0C0
+KIT_ANNOUNCEMENT_DELAY_SECONDS = 3
 
 # ── In-game D11 quick-chat triggers ──────────────────────────────────────────
 IN_GAME_TRIGGERS: Dict[str, str] = {
@@ -686,6 +687,31 @@ class KitsCog(commands.Cog):
             self._denial_log_sent.pop(key, None)
         return sent
 
+    async def _announce_claim_after_delay(
+        self,
+        server_id: str,
+        gamertag: str,
+        kit_name: str,
+        granted_at: float,
+    ) -> None:
+        """Send the in-game success notice three seconds after the kit grant."""
+        elapsed = asyncio.get_running_loop().time() - granted_at
+        delay = KIT_ANNOUNCEMENT_DELAY_SECONDS - elapsed
+        if delay > 0:
+            await asyncio.sleep(delay)
+        ok, response = await _rcon(
+            self.bot,
+            server_id,
+            f'global.say <color=red>[KITS]</color> <b>{gamertag}</b> claimed <b>{kit_name}</b>',
+        )
+        if not ok:
+            log.warning(
+                "[Kits] Kit was granted but its in-game announcement failed for %s/%s: %s",
+                gamertag,
+                kit_name,
+                response,
+            )
+
     async def cog_load(self) -> None:
         # The older implementation only exposed on_rcon_line and assumed
         # another cog would dispatch it. Start the QuickChat listener here so
@@ -1115,6 +1141,7 @@ class KitsCog(commands.Cog):
         if not ok:
             log.warning("[Kits] In-game trigger failed for %s/%s: %s", gamertag, kit_name, response)
             return
+        granted_at = asyncio.get_running_loop().time()
         cooldown_ms = int(kit_row["cooldown_minutes"]) * 60 * 1000
         for cooldown_key in dict.fromkeys(cooldown_keys):
             await set_cooldown(
@@ -1124,10 +1151,6 @@ class KitsCog(commands.Cog):
                 str(server_row["name"]),
                 cooldown_ms,
             )
-        try:
-            await _rcon(self.bot, server_id, f'global.say <color=red>[KITS]</color> <b>{gamertag}</b> claimed <b>{kit_name}</b>')
-        except Exception:
-            pass
         await send_kit_log(
             guild,
             server_id,
@@ -1135,6 +1158,12 @@ class KitsCog(commands.Cog):
             f"**{gamertag}** claimed **{kit_name}** using "
             f"**{kit_row['trigger_name'] or 'an in-game trigger'}**.",
             SUCCESS_COLOR,
+        )
+        await self._announce_claim_after_delay(
+            server_id,
+            gamertag,
+            kit_name,
+            granted_at,
         )
         log.info("[Kits] In-game trigger gave %s to %s on %s", kit_name, gamertag, server_row["name"])
 
@@ -1477,21 +1506,13 @@ class KitsCog(commands.Cog):
             return await inter.followup.send(embed=_e(
                 "Kits - Claim", f"Failed to give kit **{kit}**. RCON may be offline."
             ))
+        granted_at = asyncio.get_running_loop().time()
 
         # Save cooldown
         # Store both identities so either `/kits claim` or an in-game trigger
         # sees this same cooldown.
         await set_cooldown(inter.guild.id, inter.user.id, kit, server, cd_ms)
         await set_cooldown(inter.guild.id, ign_cooldown_key, kit, server, cd_ms)
-
-        # In-game announce
-        try:
-            await _rcon(
-                self.bot, server_id,
-                f'global.say <color=red>[KITS]</color> <b>{gamertag}</b> has claimed <b>{kit}</b>',
-            )
-        except Exception:
-            pass
 
         cd_h = kit_row["cooldown_minutes"] // 60
         cd_m = kit_row["cooldown_minutes"] % 60
@@ -1509,6 +1530,13 @@ class KitsCog(commands.Cog):
             f"{inter.user.mention} (**{gamertag}**) claimed kit **{kit}** "
             f"on **{server}**.",
             SUCCESS_COLOR,
+        )
+
+        await self._announce_claim_after_delay(
+            server_id,
+            gamertag,
+            kit,
+            granted_at,
         )
 
         log.info("[Kits] %s claimed %s on %s", gamertag, kit, server)
