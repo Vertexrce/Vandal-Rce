@@ -395,6 +395,15 @@ async def _init_killfeed_db():
                 mult_kill_thresh INTEGER NOT NULL DEFAULT 10
             )
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS killfeed_toggles (
+                guild_id   INTEGER NOT NULL,
+                server_id  TEXT    NOT NULL,
+                enabled    INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (guild_id, server_id)
+            )
+        """)
         await db.commit()
 
 
@@ -417,6 +426,34 @@ async def _get_killfeed_settings(guild_id: int) -> Dict:
         "mult_floor":  MULT_FLOOR,
         "mult_thresh": MULT_KILL_THRESHOLD,
     }
+
+
+async def _is_killfeed_enabled(guild_id: int, server_id: str) -> bool:
+    row = await _fetchone(
+        "SELECT enabled FROM killfeed_toggles WHERE guild_id=? AND server_id=?",
+        (guild_id, server_id),
+    )
+    # Existing servers stay enabled until someone explicitly toggles them off.
+    return bool(int(row["enabled"])) if row else True
+
+
+async def _set_killfeed_enabled(
+    guild_id: int,
+    server_id: str,
+    enabled: bool,
+) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT INTO killfeed_toggles (guild_id, server_id, enabled, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(guild_id, server_id) DO UPDATE SET
+                enabled=excluded.enabled,
+                updated_at=excluded.updated_at
+            """,
+            (guild_id, server_id, int(enabled), int(time.time())),
+        )
+        await db.commit()
 
 
 async def _get_killfeed_color(guild_id: int) -> Optional[int]:
@@ -997,6 +1034,8 @@ class KillFeedCog(commands.Cog):
 
         settings = await _get_killfeed_settings(guild_id)
         killer_stats, killed_stats = await _update_stats(guild_id, server_id, killer, victim, settings)
+        if not await _is_killfeed_enabled(guild_id, server_id):
+            return
         custom_color = await _get_killfeed_color(guild_id)
 
         if not (killer_is_npc and killed_is_npc):
@@ -1041,6 +1080,71 @@ class KillFeedCog(commands.Cog):
     @commands.Cog.listener()
     async def on_rcon_kill_event(self, guild_id: int, server_id: str, killer: str, killed: str):
         await self._on_kill(guild_id, server_id, killer, killed)
+
+    # ── /killfeed-toggle ──────────────────────────────────────────────────────
+
+    @app_commands.command(
+        name="killfeed-toggle",
+        description="Toggle kill-feed announcements on or off for a server",
+    )
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.describe(server="Game server whose kill feed to toggle")
+    @app_commands.autocomplete(server=_server_autocomplete)
+    async def killfeed_toggle(
+        self,
+        inter: discord.Interaction,
+        server: str,
+    ) -> None:
+        if not inter.guild:
+            return await inter.response.send_message("Server only.", ephemeral=True)
+        if (
+            not isinstance(inter.user, discord.Member)
+            or not inter.user.guild_permissions.administrator
+        ):
+            return await inter.response.send_message(
+                "Administrator permission is required to toggle the kill feed.",
+                ephemeral=True,
+            )
+        if server == "__no_server__":
+            return await inter.response.send_message(
+                "No game servers are configured yet. Add one first.",
+                ephemeral=True,
+            )
+
+        await inter.response.defer(thinking=True, ephemeral=False)
+        srv = await _fetchone(
+            "SELECT server_id, name FROM game_servers WHERE guild_id=? AND name=?",
+            (inter.guild.id, server),
+        )
+        if not srv:
+            return await inter.followup.send(
+                f'Game server **"{server}"** was not found.',
+                ephemeral=True,
+            )
+
+        server_id = str(srv["server_id"])
+        enabled = not await _is_killfeed_enabled(inter.guild.id, server_id)
+        await _set_killfeed_enabled(inter.guild.id, server_id, enabled)
+
+        state = "ON" if enabled else "OFF"
+        embed = discord.Embed(
+            title=f"{'🟢' if enabled else '🔴'} Kill Feed {state}",
+            description=(
+                f"{inter.user.mention} turned the kill feed **{state}** "
+                f"for **{srv['name']}**."
+            ),
+            color=0x2ECC71 if enabled else 0xE74C3C,
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.add_field(
+            name="While off",
+            value=(
+                "Kill-feed announcements stop in Discord and in-game. "
+                "Kill/death stats continue recording."
+            ),
+            inline=False,
+        )
+        await inter.followup.send(embed=embed)
 
     # ── /killfeed-color ───────────────────────────────────────────────────────
 
