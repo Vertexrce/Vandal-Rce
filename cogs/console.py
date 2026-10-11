@@ -73,15 +73,9 @@ async def _check_access_slash(inter: discord.Interaction, server_id: str) -> tup
         return False, "Could not resolve your guild membership."
 
     member_role_ids = {str(r.id) for r in member.roles}
-
-    # Only the console_access_role set via /setuproles grants access — nothing else.
-    srv_row = await _fetchone(
-        "SELECT console_access_role FROM server_roles WHERE guild_id=? AND server_id=?",
-        (inter.guild.id, server_id),
-    )
-    if srv_row and srv_row["console_access_role"]:
-        if srv_row["console_access_role"] in member_role_ids:
-            return True, ""
+    role_id = await _configured_console_role(inter.guild.id, server_id)
+    if role_id and role_id in member_role_ids:
+        return True, ""
 
     return False, _NO_ROLE_MSG
 
@@ -92,15 +86,9 @@ async def _check_access_prefix(ctx: commands.Context, server_id: str) -> tuple[b
         return False, "Could not resolve your guild membership."
 
     member_role_ids = {str(r.id) for r in member.roles}
-
-    # Only the console_access_role set via /setuproles grants access — nothing else.
-    srv_row = await _fetchone(
-        "SELECT console_access_role FROM server_roles WHERE guild_id=? AND server_id=?",
-        (ctx.guild.id, server_id),
-    )
-    if srv_row and srv_row["console_access_role"]:
-        if srv_row["console_access_role"] in member_role_ids:
-            return True, ""
+    role_id = await _configured_console_role(ctx.guild.id, server_id)
+    if role_id and role_id in member_role_ids:
+        return True, ""
 
     return False, _NO_ROLE_MSG
 
@@ -228,6 +216,16 @@ def _multi_ok_embed(
 
 async def _init_console_db():
     async with aiosqlite.connect(DB_PATH) as db:
+        # /setuproles stores the current guild-wide role configuration here.
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS guild_roles (
+                guild_id            INTEGER PRIMARY KEY,
+                admin_role          TEXT,
+                linked_user_role    TEXT,
+                console_access_role TEXT,
+                vip_role            TEXT
+            )
+        """)
         await db.execute("""
             CREATE TABLE IF NOT EXISTS clan_roles (
                 guild_id            INTEGER NOT NULL,
@@ -240,6 +238,32 @@ async def _init_console_db():
             )
         """)
         await db.commit()
+
+
+async def _configured_console_role(guild_id: int, server_id: str) -> str | None:
+    """Use /setuproles' guild role, falling back to older per-server settings."""
+    try:
+        row = await _fetchone(
+            "SELECT console_access_role FROM guild_roles WHERE guild_id=?",
+            (guild_id,),
+        )
+        if row and row["console_access_role"]:
+            return str(row["console_access_role"])
+    except Exception:
+        # Older databases may not have been initialized by server_setup yet.
+        pass
+
+    try:
+        row = await _fetchone(
+            "SELECT console_access_role FROM server_roles "
+            "WHERE guild_id=? AND server_id=?",
+            (guild_id, server_id),
+        )
+        if row and row["console_access_role"]:
+            return str(row["console_access_role"])
+    except Exception:
+        pass
+    return None
 
 
 # ── Shared RCON logic ─────────────────────────────────────────────────────────

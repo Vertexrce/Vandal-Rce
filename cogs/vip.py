@@ -44,6 +44,54 @@ async def _fetchall(query: str, params=()):
         return await cur.fetchall()
 
 
+async def _init_vip_db() -> None:
+    """Ensure the shared role table exists even if setuproles has not run yet."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS guild_roles (
+                guild_id            INTEGER PRIMARY KEY,
+                admin_role          TEXT,
+                linked_user_role    TEXT,
+                console_access_role TEXT,
+                vip_role            TEXT
+            )
+        """)
+        await db.commit()
+
+
+async def _get_configured_role_id(
+    guild_id: int,
+    server_id: str,
+    role_key: str,
+) -> str | None:
+    """Read a role saved by /setuproles, with compatibility for older settings."""
+    allowed = {"admin_role", "vip_role"}
+    if role_key not in allowed:
+        raise ValueError(f"Unsupported role setting: {role_key}")
+
+    try:
+        row = await _fetchone(
+            f"SELECT {role_key} FROM guild_roles WHERE guild_id=?",
+            (guild_id,),
+        )
+        if row and row[role_key]:
+            return str(row[role_key])
+    except Exception:
+        pass
+
+    try:
+        row = await _fetchone(
+            f"SELECT {role_key} FROM server_roles "
+            "WHERE guild_id=? AND server_id=?",
+            (guild_id, server_id),
+        )
+        if row and row[role_key]:
+            return str(row[role_key])
+    except Exception:
+        pass
+    return None
+
+
 async def _server_autocomplete(inter: discord.Interaction, current: str):
     if not inter.guild:
         return []
@@ -166,15 +214,11 @@ async def _has_permission(inter: discord.Interaction, server_id: str) -> bool:
     if str(member.id) == os.getenv("OWNER_ID", "").strip():
         return True
 
-    try:
-        role_row = await _fetchone(
-            "SELECT admin_role FROM server_roles WHERE guild_id=? AND server_id=?",
-            (inter.guild.id, server_id),
-        )
-    except Exception:
-        role_row = None
-
-    admin_role = str(role_row["admin_role"]) if role_row and role_row["admin_role"] else ""
+    admin_role = await _get_configured_role_id(
+        inter.guild.id,
+        server_id,
+        "admin_role",
+    )
     return bool(admin_role and admin_role in {str(role.id) for role in member.roles})
 
 
@@ -199,6 +243,9 @@ class VipCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+
+    async def cog_load(self) -> None:
+        await _init_vip_db()
 
     async def _run_vip(
         self,
@@ -292,14 +339,71 @@ class VipCog(commands.Cog):
                 ephemeral=True,
             )
 
+        vip_role_id = await _get_configured_role_id(
+            inter.guild.id,
+            str(server["server_id"]),
+            "vip_role",
+        )
+        role_warning = False
+        if not vip_role_id:
+            role_status = (
+                "No Discord VIP role is configured. Set one with "
+                "`/setuproles vip_role`."
+            )
+            role_warning = True
+        else:
+            try:
+                vip_role = inter.guild.get_role(int(vip_role_id))
+            except (TypeError, ValueError):
+                vip_role = None
+
+            if vip_role is None:
+                role_status = (
+                    "The configured Discord VIP role no longer exists. "
+                    "Select it again with `/setuproles vip_role`."
+                )
+                role_warning = True
+            else:
+                try:
+                    if add and vip_role not in member.roles:
+                        await member.add_roles(
+                            vip_role,
+                            reason=f"VIP added for {server['name']}",
+                        )
+                    elif not add and vip_role in member.roles:
+                        await member.remove_roles(
+                            vip_role,
+                            reason=f"VIP removed for {server['name']}",
+                        )
+                    role_status = (
+                        f"{vip_role.mention} assigned."
+                        if add
+                        else f"{vip_role.mention} removed."
+                    )
+                except discord.Forbidden:
+                    role_status = (
+                        f"RCON was updated, but I couldn't change {vip_role.mention}. "
+                        "Give the bot Manage Roles and move its highest role above "
+                        "the VIP role."
+                    )
+                    role_warning = True
+                except discord.HTTPException as exc:
+                    role_status = (
+                        f"RCON was updated, but Discord rejected the role change: "
+                        f"{str(exc)[:500]}"
+                    )
+                    role_warning = True
+
         action = "Added to VIP" if add else "Removed from VIP"
         result = _embed(
-            title=f"✅ {action}",
+            title=f"⚠️ {action} — Discord role needs attention" if role_warning else f"✅ {action}",
             description=f"{member.mention} is linked as **{player_name}**.",
+            color=0xFFA500 if role_warning else THEME_COLOR,
             guild=inter.guild,
         )
         result.add_field(name="Server", value=str(server["name"]), inline=True)
         result.add_field(name="RCON Command", value=f"`{command}`", inline=False)
+        result.add_field(name="Discord VIP Role", value=role_status, inline=False)
         if response and response not in {
             "Command sent.",
             "Command sent (no response received).",
