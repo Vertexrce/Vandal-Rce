@@ -44,7 +44,7 @@ from db import DB_PATH
 
 
 log = logging.getLogger("stats_leaderboard")
-THEME_COLOR = 0x5865F2
+THEME_COLOR = 0xC0C0C0
 MAX_LEADERBOARD_PLAYERS = 10
 PLAYER_POLL_INTERVAL = 5
 # A player must be observed again within this window to keep accumulating
@@ -52,9 +52,9 @@ PLAYER_POLL_INTERVAL = 5
 # indefinitely after the player leaves.
 ONLINE_STALE_SECONDS = 12
 STAT_COLORS = {
-    "kills": 0xE74C3C,
-    "deaths": 0x9B59B6,
-    "playtime": 0x2ECC71,
+    "kills": 0xC0C0C0,
+    "deaths": 0xC0C0C0,
+    "playtime": 0x,C0C0C0
 }
 
 _NPC_NAMES = {
