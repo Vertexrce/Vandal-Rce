@@ -22,6 +22,8 @@ from discord.ext import commands
 BASE_URL = "https://rust-guard.net"
 HOURS_PAGE_URL = f"{BASE_URL}/tools/hour-checker"
 LOOKUP_URL = f"{BASE_URL}/includes/ajax/"
+PSN_PROFILE_BASE_URL = "https://psnprofiles.com"
+XBOX_PROFILE_BASE_URL = "https://www.xbox.com/en-GB/play/user"
 USER_AGENT = (
     "Mozilla/5.0 (compatible; StormPopulationHours/1.0; "
     "+https://rust-guard.net/tools/hour-checker)"
@@ -199,7 +201,10 @@ def _safe_avatar(value: Any) -> str | None:
 
 
 def _profile_url(platform: str, online_id: str) -> str:
-    return f"{HOURS_PAGE_URL}/{platform}/{quote(online_id, safe='')}"
+    encoded_id = quote(online_id.strip(), safe="")
+    if platform == "psn":
+        return f"{PSN_PROFILE_BASE_URL}/{encoded_id}"
+    return f"{XBOX_PROFILE_BASE_URL}/{encoded_id}"
 
 
 def _make_embed(
