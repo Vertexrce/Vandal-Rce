@@ -17,11 +17,11 @@ RCON_PROTO    = os.getenv("RCON_PROTO",    "websocket")
 LOG_LEVEL     = os.getenv("LOG_LEVEL",     "INFO")
 
 # ── Branding ──────────────────────────────────────────────────────────────────
-THEME_COLOR   = 0xFFFF00
+THEME_COLOR   = 0xC0C0C0
 
 _domain       = os.getenv("REPLIT_DEV_DOMAIN", "")
 THUMBNAIL_URL = (
     f"https://{_domain}/api/assets/raze-r.gif"
     if _domain
-    else "https://cdn.discordapp.com/icons/1545261677401088152/1c3b8c7f91659dba75c3be9e2e020537.webp?size=1024"
+    else "https://cdn.discordapp.com/banners/1475232515211006003/29b8e465618aa8f6af56a479e3f17e39.webp?size=480"
 )
