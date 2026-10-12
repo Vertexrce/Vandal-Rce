@@ -13,8 +13,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
+from urllib.parse import quote
 
 import aiosqlite
 import discord
@@ -101,42 +103,68 @@ async def _rcon_send(host: str, port: int, password: str, command: str, timeout:
     except ImportError:
         raise RuntimeError("`websockets` package is not installed on this server.")
 
-    pw_esc     = password.replace("/", "%2F")
-    candidates = [
-        f"ws://{host}:{port}",
-        f"ws://{host}:{port}/{pw_esc}",
-        f"ws://{host}:{port}/?password={pw_esc}",
-        f"ws://{host}:{port}/ws",
-        f"ws://{host}:{port}/ws/{pw_esc}",
-    ]
+    # Rust WebRCON authenticates with the password in the URL path.
+    # Quote all reserved characters so they cannot change the URL structure.
+    url = f"ws://{host}:{port}/{quote(password, safe='')}"
+    connect_options = {
+        "open_timeout": 4,
+        "close_timeout": 0.5,
+        "ping_interval": None,
+    }
 
-    last_err = "Could not connect — check host, port, and RCON password."
-    for url in candidates:
-        try:
-            async with asyncio.timeout(timeout):
-                async with _ws.connect(
-                    url,
-                    open_timeout=4,
-                    close_timeout=0.5,
-                    ping_interval=None,
-                ) as ws:
-                    payload = {"Identifier": 1, "Message": command, "Name": "WebRcon"}
-                    await ws.send(json.dumps(payload))
-                    try:
-                        # Many Rust RCON commands do not return a response.
-                        # Waiting eight seconds for one makes a successful
-                        # command feel stalled, so keep only a short window
-                        # for commands that do respond immediately.
-                        raw  = await asyncio.wait_for(ws.recv(), timeout=1.0)
-                        data = json.loads(raw)
-                        return data.get("Message", "Command sent.")
-                    except asyncio.TimeoutError:
-                        return "Command sent (no response received)."
-        except Exception as exc:
-            last_err = str(exc)
-            continue
+    # websockets 15+ automatically uses system/environment proxies. Those
+    # proxies may reject raw game-server WebSocket upgrades with HTTP 501.
+    # Older supported versions don't have this option and don't auto-proxy.
+    try:
+        if "proxy" in inspect.signature(_ws.connect).parameters:
+            connect_options["proxy"] = None
+    except (TypeError, ValueError):
+        pass
 
-    raise RuntimeError(last_err)
+    try:
+        async with asyncio.timeout(timeout):
+            async with _ws.connect(url, **connect_options) as ws:
+                payload = {"Identifier": 1, "Message": command, "Name": "WebRcon"}
+                await ws.send(json.dumps(payload))
+
+                try:
+                    # Many Rust RCON commands don't return a response.
+                    raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    return "Command sent (no response received)."
+
+                # The command is already sent; don't reconnect and risk sending
+                # it twice just because the response is unexpected.
+                try:
+                    data = json.loads(raw)
+                except (json.JSONDecodeError, TypeError):
+                    return str(raw)[:1000] or "Command sent."
+
+                if isinstance(data, dict):
+                    return str(data.get("Message") or "Command sent.")
+                return str(data)[:1000] or "Command sent."
+    except Exception as exc:
+        response = getattr(exc, "response", None)
+        status = (
+            getattr(response, "status_code", None)
+            or getattr(response, "status", None)
+            or getattr(exc, "status_code", None)
+        )
+        if status:
+            if int(status) == 501:
+                raise RuntimeError(
+                    f"RCON endpoint rejected the WebSocket upgrade (HTTP 501) "
+                    f"at {host}:{port}. Verify this is the Rust RCON host and "
+                    f"port, Rust is configured with `+rcon.web 1`, and any "
+                    f"server-side proxy forwards WebSocket upgrades."
+                ) from exc
+            raise RuntimeError(
+                f"RCON WebSocket handshake was rejected (HTTP {status}) "
+                f"at {host}:{port}. Check the RCON host, port, and password."
+            ) from exc
+        raise RuntimeError(
+            f"Could not connect to Rust WebRCON at {host}:{port}: {exc}"
+        ) from exc
 
 
 # ── Embed helpers ─────────────────────────────────────────────────────────────
