@@ -97,7 +97,7 @@ async def _check_access_prefix(ctx: commands.Context, server_id: str) -> tuple[b
 
 # ── RCON send ─────────────────────────────────────────────────────────────────
 
-async def _rcon_send(host: str, port: int, password: str, command: str, timeout: float = 6.0) -> str:
+async def _rcon_send(host: str, port: int, password: str, command: str, timeout: float = 18.0) -> str:
     try:
         import websockets as _ws
     except ImportError:
@@ -107,7 +107,7 @@ async def _rcon_send(host: str, port: int, password: str, command: str, timeout:
     # Quote all reserved characters so they cannot change the URL structure.
     url = f"ws://{host}:{port}/{quote(password, safe='')}"
     connect_options = {
-        "open_timeout": 4,
+        "open_timeout": 8,
         "close_timeout": 0.5,
         "ping_interval": None,
     }
@@ -123,27 +123,44 @@ async def _rcon_send(host: str, port: int, password: str, command: str, timeout:
 
     try:
         async with asyncio.timeout(timeout):
-            async with _ws.connect(url, **connect_options) as ws:
-                payload = {"Identifier": 1, "Message": command, "Name": "WebRcon"}
-                await ws.send(json.dumps(payload))
-
+            for attempt in range(2):
                 try:
-                    # Many Rust RCON commands don't return a response.
-                    raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
-                except asyncio.TimeoutError:
-                    return "Command sent (no response received)."
+                    async with _ws.connect(url, **connect_options) as ws:
+                        payload = {"Identifier": 1, "Message": command, "Name": "WebRcon"}
+                        await ws.send(json.dumps(payload))
 
-                # The command is already sent; don't reconnect and risk sending
-                # it twice just because the response is unexpected.
-                try:
-                    data = json.loads(raw)
-                except (json.JSONDecodeError, TypeError):
-                    return str(raw)[:1000] or "Command sent."
+                        try:
+                            # Many Rust RCON commands don't return a response.
+                            raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
+                        except asyncio.TimeoutError:
+                            return "Command sent (no response received)."
 
-                if isinstance(data, dict):
-                    return str(data.get("Message") or "Command sent.")
-                return str(data)[:1000] or "Command sent."
+                        # The command is already sent; don't reconnect and risk sending
+                        # it twice just because the response is unexpected.
+                        try:
+                            data = json.loads(raw)
+                        except (json.JSONDecodeError, TypeError):
+                            return str(raw)[:1000] or "Command sent."
+
+                        if isinstance(data, dict):
+                            return str(data.get("Message") or "Command sent.")
+                        return str(data)[:1000] or "Command sent."
+                except (TimeoutError, OSError):
+                    # Only retry failures while opening the socket. The command
+                    # has not been sent yet, so retrying cannot execute it twice.
+                    if attempt == 0:
+                        await asyncio.sleep(0.5)
+                        continue
+                    raise
     except Exception as exc:
+        if isinstance(exc, TimeoutError):
+            raise RuntimeError(
+                f"Rust WebRCON handshake timed out at {host}:{port} after two attempts. "
+                f"The game server can be online while its RCON endpoint is unreachable. "
+                f"Verify this is the WebRCON port (not the game/query port), enable "
+                f"`+rcon.web 1`, and allow inbound TCP from the bot host in the "
+                f"server firewall/provider panel."
+            ) from exc
         response = getattr(exc, "response", None)
         status = (
             getattr(response, "status_code", None)
