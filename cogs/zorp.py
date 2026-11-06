@@ -972,6 +972,26 @@ class ZorpGroup(app_commands.Group, name=COMMAND_NAME, description="Manage offli
 
         await _zone_create_green(bot, srv, clan_name, x, y, z, size)
 
+        # Notify every member of the clan by DM that offline protection was created.
+        team_dm = discord.Embed(
+            title="ZORP - Offline Protection Created",
+            description=(
+                f"Your offline protection request for **{clan_name}** on "
+                f"**{srv['name']}** has been automatically approved!\n\n"
+                "🟢 **Current State:** Green (OFF)\n"
+                "Use `/zorp toggle` to turn it on when you go offline."
+            ),
+            color=0x2ECC71,
+        )
+        team_dm.set_image(
+            url="https://images-ext-1.discordapp.net/external/R97xrqIxb6BnlRPtyXlMNfivcmDKi18kzWvS1JFbcts/https/i.imgur.com/Ldc7r85.png"
+        )
+        team_dm.set_footer(
+            text=f"ZORP - Get Offline Protection - {srv['name']}"
+        )
+        team_dm.timestamp = discord.utils.utcnow()
+        await _dm_clan(bot, guild_id, server_id, clan_name, team_dm)
+
         await _log(
             inter.guild, channels,
             "✅ ZORP Zone Auto-Accepted",
