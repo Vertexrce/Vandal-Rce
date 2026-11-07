@@ -218,6 +218,19 @@ CREATE TABLE IF NOT EXISTS player_links (
 CREATE INDEX IF NOT EXISTS idx_player_links_gamer_tag
     ON player_links (guild_id, server_id, gamer_tag COLLATE NOCASE);
 
+CREATE TABLE IF NOT EXISTS event_leaderboard (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    server_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    event_name TEXT NOT NULL,
+    gamer_tag TEXT NOT NULL,
+    points INTEGER DEFAULT 0,
+    wins INTEGER DEFAULT 0,
+    participations INTEGER DEFAULT 0,
+    UNIQUE(guild_id, server_id, event_type, event_name, gamer_tag)
+);
+
 """
 
 async def ensure_settings_table():
