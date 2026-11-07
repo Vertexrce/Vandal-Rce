@@ -33,7 +33,7 @@ try:
     from config import THEME_COLOR, THUMBNAIL_URL, SERVER_NAME
 except ImportError:
     import builtins as _builtins
-    THEME_COLOR   = getattr(_builtins, "THEME_COLOR",   0xFF0000)
+    THEME_COLOR   = getattr(_builtins, "THEME_COLOR",   0xFF2400)
     THUMBNAIL_URL = getattr(_builtins, "THUMBNAIL_URL", "")
     SERVER_NAME   = getattr(_builtins, "SERVER_NAME",   "Server")
 
