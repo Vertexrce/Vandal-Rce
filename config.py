@@ -17,7 +17,7 @@ RCON_PROTO    = os.getenv("RCON_PROTO",    "websocket")
 LOG_LEVEL     = os.getenv("LOG_LEVEL",     "INFO")
 
 # ── Branding ──────────────────────────────────────────────────────────────────
-THEME_COLOR   = 0xC0C0C0
+THEME_COLOR   = 0xFF2400
 
 _domain       = os.getenv("REPLIT_DEV_DOMAIN", "")
 THUMBNAIL_URL = (
