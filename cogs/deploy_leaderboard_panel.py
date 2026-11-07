@@ -24,7 +24,7 @@ from discord.ext import commands
 
 from db import DB_PATH
 
-BRAND    = 0x008000
+BRAND    = 0xFF2400
 GIF_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "raze-r.gif")
 
 EVENT_TYPES = [
@@ -219,7 +219,7 @@ class DeployLeaderboardPanelCog(commands.Cog):
         view = discord.ui.View(timeout=None)
         view.add_item(discord.ui.Button(
             custom_id=f"lb_panel_btn_{_enc(server)}",
-            label="Waffles Events",
+            label="Vandal Events",
             style=discord.ButtonStyle.primary,
             emoji="🏆",
         ))
