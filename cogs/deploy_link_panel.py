@@ -11,7 +11,7 @@
 # All bot responses (link, unlink, errors) are ephemeral — only the person
 # who clicked the button can see them.
 #
-# Reads from game_servers, player_links, and server_roles tables.
+# Reads from game_servers, player_links, and guild_roles (with a legacy server_roles fallback).
 
 from __future__ import annotations
 
@@ -57,15 +57,36 @@ async def _get_server_by_name(guild_id: int, name: str):
 
 
 async def _get_linked_role_id(guild_id: int, server_id: str) -> str | None:
+    """Read the guild-wide role configured by /setuproles.
+
+    Fall back to the legacy per-game-server setting so older setups keep working.
+    """
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        cur = await db.execute(
-            "SELECT linked_user_role FROM server_roles WHERE guild_id=? AND server_id=?",
-            (guild_id, server_id),
-        )
-        row = await cur.fetchone()
-        return str(row["linked_user_role"]) if row and row["linked_user_role"] else None
 
+        # Current /setuproles stores this in guild_roles (one role per Discord server).
+        try:
+            cur = await db.execute(
+                "SELECT linked_user_role FROM guild_roles WHERE guild_id=?",
+                (guild_id,),
+            )
+            row = await cur.fetchone()
+            if row and row["linked_user_role"]:
+                return str(row["linked_user_role"])
+        except aiosqlite.OperationalError:
+            # Older databases may not have the guild-wide table yet.
+            pass
+
+        # Backward compatibility for older per-game-server configurations.
+        try:
+            cur = await db.execute(
+                "SELECT linked_user_role FROM server_roles WHERE guild_id=? AND server_id=?",
+                (guild_id, server_id),
+            )
+            row = await cur.fetchone()
+            return str(row["linked_user_role"]) if row and row["linked_user_role"] else None
+        except aiosqlite.OperationalError:
+            return None
 
 async def _get_link(guild_id: int, server_id: str, discord_id: int):
     async with aiosqlite.connect(DB_PATH) as db:
@@ -172,7 +193,20 @@ class LinkModal(discord.ui.Modal, title="Link Your Account"):
         if existing:
             console_label = "Xbox" if existing["console"] == "xbox" else "PlayStation"
             role_id = await _get_linked_role_id(inter.guild.id, self.server_id)
-            role_obj = inter.guild.get_role(int(role_id)) if role_id and isinstance(inter.user, discord.Member) else None
+            role_obj = inter.guild.get_role(int(role_id)) if role_id else None
+            role_status = "Not configured"
+            if role_id:
+                if not role_obj:
+                    role_status = "Configured role no longer exists"
+                elif isinstance(inter.user, discord.Member):
+                    try:
+                        if role_obj not in inter.user.roles:
+                            await inter.user.add_roles(role_obj, reason="Ensure linked role is assigned")
+                        role_status = role_obj.mention
+                    except discord.Forbidden:
+                        role_status = "Could not assign — check Manage Roles and bot role hierarchy"
+                    except discord.HTTPException:
+                        role_status = "Discord rejected the role assignment"
 
             e = discord.Embed(
                 title="✅ Already Linked!",
@@ -182,7 +216,7 @@ class LinkModal(discord.ui.Modal, title="Link Your Account"):
             e.set_thumbnail(url=THUMB_OK)
             e.add_field(name="Tag",     value=existing["gamer_tag"], inline=True)
             e.add_field(name="Console", value=console_label,         inline=True)
-            e.add_field(name="Role",    value=role_obj.mention if role_obj else "None", inline=True)
+            e.add_field(name="Role",    value=role_status, inline=True)
             e.set_footer(
                 text="Already Linked",
                 icon_url=inter.guild.icon.url if inter.guild.icon else None,
@@ -207,13 +241,21 @@ class LinkModal(discord.ui.Modal, title="Link Your Account"):
         # Assign linked_user_role
         role_id  = await _get_linked_role_id(inter.guild.id, self.server_id)
         role_obj = None
+        role_status = "Not configured"
         if role_id and isinstance(inter.user, discord.Member):
             role_obj = inter.guild.get_role(int(role_id))
             if role_obj:
                 try:
                     await inter.user.add_roles(role_obj, reason="Gamer-tag linked")
+                    role_status = role_obj.mention
                 except discord.Forbidden:
                     role_obj = None
+                    role_status = "Could not assign — check Manage Roles and bot role hierarchy"
+                except discord.HTTPException:
+                    role_obj = None
+                    role_status = "Discord rejected the role assignment"
+            else:
+                role_status = "Configured role no longer exists"
 
         console_label = "Xbox" if console_raw == "xbox" else "PlayStation"
 
@@ -225,7 +267,7 @@ class LinkModal(discord.ui.Modal, title="Link Your Account"):
         e.set_thumbnail(url=THUMB_OK)
         e.add_field(name="Tag",           value=gamer_tag,     inline=True)
         e.add_field(name="Console",       value=console_label, inline=True)
-        e.add_field(name="Role Assigned", value=role_obj.mention if role_obj else "None", inline=True)
+        e.add_field(name="Role Assigned", value=role_status, inline=True)
         e.set_footer(
             text="Gamer-Tag Linked!",
             icon_url=inter.guild.icon.url if inter.guild.icon else None,

@@ -118,6 +118,7 @@ async def _init_db():
                 channel_creation        INTEGER NOT NULL DEFAULT 1,
                 voice_channel_creation  INTEGER NOT NULL DEFAULT 1,
                 auto_approve            INTEGER NOT NULL DEFAULT 1,
+                chat_access_role_id     INTEGER,
                 PRIMARY KEY (guild_id, server_id)
             )
         """)
@@ -194,13 +195,16 @@ async def _init_db():
             )
         """)
 
-        # Migrate: add auto_approve column if this DB was created without it
-        try:
-            await db.execute(
-                "ALTER TABLE clan_server_config ADD COLUMN auto_approve INTEGER NOT NULL DEFAULT 1"
-            )
-        except Exception:
-            pass
+        # Migrate columns added after the initial clan setup schema.
+        for column_sql in (
+            "ALTER TABLE clan_server_config ADD COLUMN auto_approve INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE clan_server_config ADD COLUMN chat_access_role_id INTEGER",
+        ):
+            try:
+                await db.execute(column_sql)
+            except Exception:
+                # Column already exists.
+                pass
 
         await db.execute("""
             CREATE TABLE IF NOT EXISTS clan_panels (
@@ -1016,6 +1020,7 @@ class ClansCog(commands.Cog):
         channel_creation      = "Create a text channel per clan?",
         voice_channel_creation= "Create a voice channel per clan?",
         auto_approve          = "Skip the application step and create clans instantly?",
+        chat_access_role      = "Optional role that can view and send messages in every clan text channel",
     )
     @app_commands.autocomplete(server=_server_autocomplete)
     @app_commands.guild_only()
@@ -1030,6 +1035,7 @@ class ClansCog(commands.Cog):
         channel_creation: bool,
         voice_channel_creation: bool,
         auto_approve: bool,
+        chat_access_role: Optional[discord.Role] = None,
     ):
         if not _is_admin(inter):
             return await inter.response.send_message(
@@ -1070,8 +1076,8 @@ class ClansCog(commands.Cog):
         await _execute("""
             INSERT INTO clan_server_config
                 (guild_id, server_id, app_channel_id, invite_channel_id, active_clans_channel_id,
-                 role_creation, channel_creation, voice_channel_creation, auto_approve)
-            VALUES (?,?,?,?,?,?,?,?,?)
+                 role_creation, channel_creation, voice_channel_creation, auto_approve, chat_access_role_id)
+            VALUES (?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(guild_id, server_id) DO UPDATE SET
                 app_channel_id=excluded.app_channel_id,
                 invite_channel_id=excluded.invite_channel_id,
@@ -1079,11 +1085,13 @@ class ClansCog(commands.Cog):
                 role_creation=excluded.role_creation,
                 channel_creation=excluded.channel_creation,
                 voice_channel_creation=excluded.voice_channel_creation,
-                auto_approve=excluded.auto_approve
+                auto_approve=excluded.auto_approve,
+                chat_access_role_id=COALESCE(excluded.chat_access_role_id, clan_server_config.chat_access_role_id)
         """, (
             inter.guild.id, str(srv["server_id"]),
             application_channel.id, invite_channel.id, active_clans_channel.id,
             int(role_creation), int(channel_creation), int(voice_channel_creation), int(auto_approve),
+            chat_access_role.id if chat_access_role else None,
         ))
 
         init_e = discord.Embed(title="Active Clans", description="*No active clans at the moment.*", color=THEME_COLOR)
@@ -1109,7 +1117,8 @@ class ClansCog(commands.Cog):
             value=(f"**Role Creation:** {'✅' if role_creation else '❌'}\n"
                    f"**Text Channels:** {'✅' if channel_creation else '❌'}\n"
                    f"**Voice Channels:** {'✅' if voice_channel_creation else '❌'}\n"
-                   f"**Auto-Approve:** {'✅' if auto_approve else '❌'}"),
+                   f"**Auto-Approve:** {'✅' if auto_approve else '❌'}\n"
+                   f"**Clan Chat Access:** {chat_access_role.mention if chat_access_role else 'Not set'}"),
             inline=True)
         await inter.followup.send(embed=e)
 
@@ -1227,10 +1236,12 @@ class ClansCog(commands.Cog):
                 guild.me:           discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_messages=True, manage_channels=True),
             }
             if role_id:
-                overwrites[guild.get_role(role_id)] = discord.PermissionOverwrite(
-                    view_channel=True, send_messages=True, read_message_history=True,
-                    add_reactions=True, attach_files=True, embed_links=True,
-                )
+                clan_role = guild.get_role(role_id)
+                if clan_role:
+                    overwrites[clan_role] = discord.PermissionOverwrite(
+                        view_channel=True, send_messages=True, read_message_history=True,
+                        add_reactions=True, attach_files=True, embed_links=True,
+                    )
             else:
                 member = guild.get_member(user_id)
                 if member:
@@ -1247,9 +1258,25 @@ class ClansCog(commands.Cog):
                 })
 
             if config["channel_creation"]:
+                # This extra role is for clan text chat only. Existing clan-role
+                # and owner permissions remain unchanged.
+                text_overwrites = dict(overwrites)
+                configured_chat_role_id = config["chat_access_role_id"] if "chat_access_role_id" in config.keys() else None
+                if configured_chat_role_id:
+                    chat_role = guild.get_role(int(configured_chat_role_id))
+                    if chat_role:
+                        text_overwrites[chat_role] = discord.PermissionOverwrite(
+                            view_channel=True,
+                            send_messages=True,
+                            read_message_history=True,
+                            add_reactions=True,
+                            attach_files=True,
+                            embed_links=True,
+                        )
+
                 ch = await guild.create_text_channel(
                     f"{name.lower().replace(' ', '-')}",
-                    overwrites=overwrites,
+                    overwrites=text_overwrites,
                     category=category,
                     reason=f"Channel for clan {name}",
                 )
