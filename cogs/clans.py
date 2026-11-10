@@ -132,6 +132,7 @@ async def _init_db():
                 clantag          TEXT    NOT NULL,
                 color            TEXT    NOT NULL DEFAULT '#ffffff',
                 description      TEXT,
+                image_url        TEXT,
                 owner_id         INTEGER NOT NULL,
                 role_id          INTEGER,
                 channel_id       INTEGER,
@@ -199,6 +200,7 @@ async def _init_db():
         for column_sql in (
             "ALTER TABLE clan_server_config ADD COLUMN auto_approve INTEGER NOT NULL DEFAULT 1",
             "ALTER TABLE clan_server_config ADD COLUMN chat_access_role_id INTEGER",
+            "ALTER TABLE clans ADD COLUMN image_url TEXT",
         ):
             try:
                 await db.execute(column_sql)
@@ -392,6 +394,100 @@ async def _add_member(clan_id: int, user_id: int, role: str = "member"):
         "INSERT OR IGNORE INTO clan_members (clan_id, user_id, clan_role, joined_at) VALUES (?,?,?,?)",
         (clan_id, user_id, role, int(time.time())),
     )
+
+
+async def join_clan_with_code(
+    guild: discord.Guild,
+    server_id: str,
+    user_id: int,
+    code: str,
+) -> object:
+    """Join through the shared invite-code table used by Discord and the website."""
+    guild_id = guild.id
+    code_key = str(code or "").strip().lower()
+    if not code_key:
+        raise ValueError("Enter an invite code.")
+    member = guild.get_member(user_id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(user_id)
+        except discord.NotFound:
+            raise ValueError("Join the VANDAL Discord server before joining a clan.")
+    if await _is_in_any_clan(guild, guild_id, user_id):
+        raise ValueError("Leave your current clan before joining a new one.")
+
+    now = int(time.time())
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        await db.execute("BEGIN IMMEDIATE")
+        cur = await db.execute(
+            "SELECT * FROM clan_invite_codes WHERE code=? AND guild_id=?",
+            (code_key, guild_id),
+        )
+        invite = await cur.fetchone()
+        if not invite:
+            await db.rollback()
+            raise ValueError("This invite code does not exist or has been deleted.")
+        if str(invite["server_id"]) != str(server_id):
+            await db.rollback()
+            raise ValueError("This invite code is for a different game server.")
+        if int(invite["expires_at"]) < now:
+            await db.rollback()
+            raise ValueError("This invite code has expired.")
+        if invite["max_uses"] and int(invite["current_uses"]) >= int(invite["max_uses"]):
+            await db.rollback()
+            raise ValueError("This invite code has reached its maximum number of uses.")
+
+        cur = await db.execute("SELECT * FROM clans WHERE id=? AND guild_id=? AND server_id=?",
+                               (invite["clan_id"], guild_id, str(server_id)))
+        clan_row = await cur.fetchone()
+        if not clan_row:
+            await db.execute(
+                "DELETE FROM clan_invite_codes WHERE code=? AND guild_id=?",
+                (code_key, guild_id),
+            )
+            await db.commit()
+            raise ValueError("The clan for this code no longer exists.")
+
+        cur = await db.execute(
+            """UPDATE clan_invite_codes
+               SET current_uses=current_uses+1
+               WHERE code=? AND guild_id=? AND expires_at>=?
+                 AND (max_uses IS NULL OR current_uses<max_uses)""",
+            (code_key, guild_id, now),
+        )
+        if cur.rowcount != 1:
+            await db.rollback()
+            raise ValueError("This invite code has expired or reached its usage limit.")
+        await db.execute(
+            "INSERT INTO clan_members (clan_id, user_id, clan_role, joined_at) VALUES (?,?,?,?)",
+            (clan_row["id"], user_id, "member", now),
+        )
+        await db.commit()
+
+    if clan_row["role_id"]:
+        role = guild.get_role(int(clan_row["role_id"]))
+        if role and member:
+            try:
+                await member.add_roles(role, reason="Joined a clan with an invite code")
+            except Exception:
+                # The membership and invite use are already committed. Preserve
+                # the shared join result and let an admin repair Discord perms.
+                pass
+
+    await _update_active_clans(guild, guild_id, str(server_id))
+    if clan_row["channel_id"]:
+        channel = guild.get_channel(int(clan_row["channel_id"]))
+        if channel:
+            try:
+                await channel.send(embed=discord.Embed(
+                    title="👋 New Member!",
+                    description=f"Welcome to **{clan_row['name']}**, {member.mention if member else f'<@{user_id}>'}!\nJoined via invite code `{code_key}`.",
+                    color=THEME_COLOR,
+                ))
+            except Exception:
+                pass
+    return clan_row
 
 
 # ── Role-member sync ──────────────────────────────────────────────────────────
@@ -620,6 +716,178 @@ async def _do_update_active_clans(guild: discord.Guild, guild_id: int, server_id
                 )
         except Exception:
             pass
+
+
+async def create_clan_for_website(
+    bot: commands.Bot,
+    guild: discord.Guild,
+    server_id: str,
+    owner_id: int,
+    payload: dict,
+) -> object:
+    """Create a website-submitted clan using the bot's configured clan system."""
+    import re
+
+    server_id = str(server_id)
+    name = str(payload.get("name") or "").strip()
+    tag = str(payload.get("tag") or "").strip().upper()
+    description = str(payload.get("description") or "").strip()[:200]
+    image_url = str(payload.get("imageUrl") or "").strip()[:500] or None
+    raw_color = str(payload.get("color") or "blue").strip().lower()
+
+    if not re.fullmatch(r"[a-zA-Z0-9 _-]{3,20}", name):
+        raise ValueError("Clan name must be 3–20 characters using letters, numbers, spaces, hyphens, or underscores.")
+    if not re.fullmatch(r"[A-Z0-9]{1,4}", tag):
+        raise ValueError("Clan tag must be 1–4 letters or numbers.")
+    color_hex = COLOR_MAP.get(raw_color, raw_color)
+    if not re.fullmatch(r"#[0-9a-fA-F]{6}", color_hex):
+        raise ValueError("Choose a valid clan color.")
+    if image_url and not image_url.startswith(("https://", "http://")):
+        raise ValueError("Clan image URL is invalid.")
+
+    server = await _fetchone(
+        "SELECT * FROM game_servers WHERE guild_id=? AND server_id=?",
+        (guild.id, server_id),
+    )
+    if not server:
+        raise ValueError("This game server is not registered with the RCE bot.")
+    config = await _get_config(guild.id, server_id)
+    if not config or not config["active_clans_channel_id"]:
+        raise ValueError("Clan setup is incomplete. Ask an admin to run `/clan setup` for this server first.")
+    if not config["role_creation"] or not config["channel_creation"]:
+        raise ValueError("Run `/clan setup` with clan role creation and text-channel creation enabled before creating clans on the website.")
+
+    member = guild.get_member(int(owner_id))
+    if member is None:
+        try:
+            member = await guild.fetch_member(int(owner_id))
+        except discord.NotFound:
+            raise ValueError("Join the VANDAL Discord server before creating a clan.")
+    if await _is_in_any_clan(guild, guild.id, int(owner_id)):
+        raise ValueError("Leave your current clan before creating another one.")
+    if await _get_clan_by_name(guild.id, server_id, name):
+        raise ValueError("A clan with that name already exists on this server.")
+    if await _fetchone(
+        "SELECT id FROM clans WHERE guild_id=? AND server_id=? AND LOWER(clantag)=LOWER(?)",
+        (guild.id, server_id, tag),
+    ):
+        raise ValueError("That clan tag is already in use on this server.")
+
+    now = int(time.time())
+    await _execute(
+        """INSERT INTO clans
+           (guild_id, server_id, name, clantag, color, description, image_url, owner_id, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (guild.id, server_id, name, tag, color_hex, description, image_url, int(owner_id), now),
+    )
+    clan_row = await _get_clan_by_name(guild.id, server_id, name)
+    clan_id = int(clan_row["id"])
+    await _add_member(clan_id, int(owner_id), "owner")
+
+    created_role = None
+    created_text = None
+    created_voice = None
+    created_category = None
+    try:
+        role_id = channel_id = voice_id = None
+        if config["role_creation"]:
+            created_role = await guild.create_role(
+                name=f"{name} [{tag}]",
+                color=discord.Color(int(color_hex.lstrip("#"), 16)),
+                mentionable=True,
+                reason=f"Clan role for {name} created from the website",
+            )
+            role_id = created_role.id
+            await member.add_roles(created_role, reason="Clan owner")
+
+        bot_member = guild.me or (guild.get_member(bot.user.id) if bot.user else None)
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        }
+        if bot_member:
+            overwrites[bot_member] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, manage_messages=True,
+                manage_channels=True, read_message_history=True,
+            )
+        if created_role:
+            overwrites[created_role] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True,
+                add_reactions=True, attach_files=True, embed_links=True,
+            )
+        else:
+            overwrites[member] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True,
+            )
+
+        category_name = f"{server['name']} Clans"
+        category = discord.utils.get(guild.categories, name=category_name)
+        if not category:
+            category = await guild.create_category(
+                category_name,
+                overwrites={
+                    guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                    **({bot_member: discord.PermissionOverwrite(view_channel=True)} if bot_member else {}),
+                },
+                reason=f"Clan category for {server['name']}",
+            )
+            created_category = category
+
+        if config["channel_creation"]:
+            text_overwrites = dict(overwrites)
+            chat_role_id = config["chat_access_role_id"] if "chat_access_role_id" in config.keys() else None
+            chat_role = guild.get_role(int(chat_role_id)) if chat_role_id else None
+            if chat_role:
+                text_overwrites[chat_role] = discord.PermissionOverwrite(
+                    view_channel=True, send_messages=True, read_message_history=True,
+                    add_reactions=True, attach_files=True, embed_links=True,
+                )
+            channel_name = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-")[:90] or f"clan-{clan_id}"
+            created_text = await guild.create_text_channel(
+                channel_name, overwrites=text_overwrites, category=category,
+                reason=f"Channel for clan {name} created from the website",
+            )
+            channel_id = created_text.id
+
+        if config["voice_channel_creation"]:
+            created_voice = await guild.create_voice_channel(
+                f"{name} Voice"[:100], overwrites=overwrites, category=category,
+                reason=f"Voice channel for clan {name} created from the website",
+            )
+            voice_id = created_voice.id
+
+        await _execute(
+            "UPDATE clans SET role_id=?, channel_id=?, voice_channel_id=? WHERE id=?",
+            (role_id, channel_id, voice_id, clan_id),
+        )
+        if created_text:
+            welcome = discord.Embed(
+                title=f"Welcome to {name}!",
+                description=f"Clan **[{tag}] {name}** was created from the VANDAL website.\nUse `/clan invitecode` to create a code members can use on Discord or the website.",
+                color=discord.Color(int(color_hex.lstrip("#"), 16)),
+            )
+            await created_text.send(
+                content=member.mention,
+                embed=welcome,
+                allowed_mentions=discord.AllowedMentions(users=[member]),
+            )
+        await _do_update_active_clans(guild, guild.id, server_id)
+    except Exception:
+        for asset in (created_voice, created_text, created_role):
+            if asset:
+                try:
+                    await asset.delete(reason="Website clan creation rolled back")
+                except Exception:
+                    pass
+        if created_category:
+            try:
+                if not created_category.channels:
+                    await created_category.delete(reason="Website clan creation rolled back")
+            except Exception:
+                pass
+        await _delete_clan(guild.id, server_id, clan_id)
+        raise
+
+    return await _fetchone("SELECT * FROM clans WHERE id=?", (clan_id,))
 
 
 def _progress_bar(current: int, target: int, length: int = 10) -> str:
@@ -2151,61 +2419,13 @@ class ClansCog(commands.Cog):
         guild_id  = inter.guild.id
         server_id = str(srv["server_id"])
         code_key  = code.strip().lower()
-
-        code_row = await _fetchone(
-            "SELECT * FROM clan_invite_codes WHERE code=? AND guild_id=?",
-            (code_key, guild_id),
-        )
-        if not code_row:
-            return await inter.followup.send(embed=_err_embed(inter, "❌ Invalid Code",
-                "This invite code does not exist or has been deleted."), ephemeral=True)
-
-        now = int(time.time())
-        if code_row["expires_at"] < now:
-            return await inter.followup.send(embed=_err_embed(inter, "❌ Expired", "This invite code has expired."), ephemeral=True)
-
-        if code_row["max_uses"] and code_row["current_uses"] >= code_row["max_uses"]:
-            return await inter.followup.send(embed=_err_embed(inter, "❌ Limit Reached",
-                "This invite code has reached its maximum number of uses."), ephemeral=True)
-
-        if await _is_in_any_clan(inter.guild, guild_id, inter.user.id):
-            return await inter.followup.send(embed=_err_embed(inter, "❌ Already in a Clan",
-                "Leave your current clan before joining a new one."), ephemeral=True)
-
-        clan_row = await _fetchone("SELECT * FROM clans WHERE id=?", (code_row["clan_id"],))
-        if not clan_row:
-            await _execute("DELETE FROM clan_invite_codes WHERE code=? AND guild_id=?", (code_key, guild_id))
-            return await inter.followup.send(embed=_err_embed(inter, "❌ Clan Not Found",
-                "The clan for this code no longer exists."), ephemeral=True)
-
-        await _add_member(clan_row["id"], inter.user.id, "member")
-        await _execute(
-            "UPDATE clan_invite_codes SET current_uses=current_uses+1 WHERE code=? AND guild_id=?",
-            (code_key, guild_id),
-        )
-
-        if clan_row["role_id"]:
-            disc_role = inter.guild.get_role(int(clan_row["role_id"]))
-            member    = inter.guild.get_member(inter.user.id)
-            if disc_role and member:
-                try:
-                    await member.add_roles(disc_role)
-                except Exception:
-                    pass
-
-        await _update_active_clans(inter.guild, guild_id, server_id)
-
-        if clan_row["channel_id"]:
-            ch = inter.guild.get_channel(int(clan_row["channel_id"]))
-            if ch:
-                try:
-                    await ch.send(embed=discord.Embed(
-                        title="👋 New Member!",
-                        description=f"Welcome to **{clan_row['name']}**, {inter.user.mention}!\nJoined via invite code `{code_key}`.",
-                        color=THEME_COLOR,
-                    ))
-                except Exception:
-                    pass
+        try:
+            clan_row = await join_clan_with_code(inter.guild, server_id, inter.user.id, code_key)
+        except ValueError as error:
+            return await inter.followup.send(
+                embed=_err_embed(inter, "❌ Cannot Join", str(error)),
+                ephemeral=True,
+            )
 
         await inter.followup.send(embed=_ok_embed(inter, "✅ Joined Clan!",
             f"You have joined **[{clan_row['clantag']}] {clan_row['name']}**!"), ephemeral=True)
