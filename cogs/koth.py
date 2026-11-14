@@ -4072,7 +4072,7 @@ async def _test_gates_execute_command(
 # SHARED COMMAND HELPERS
 # ===========================================================================
 
-async def _validate_server_and_rcon(interaction: discord.Interaction, server_name: str) -> Optional[dict]:
+async def _validate_server_and_rcon(interaction: discord.Interaction, server_name: str, *, verify_rcon: bool = True) -> Optional[dict]:
     # Look up server credentials from game_servers SQLite
     try:
         async with aiosqlite.connect(_GS_DB_PATH) as _db:
@@ -4103,14 +4103,15 @@ async def _validate_server_and_rcon(interaction: discord.Interaction, server_nam
     }
 
     # Verify RCON is reachable
-    verify = await KothRconHelper.verify_connection(server_data)
-    if not verify['connected']:
-        embed = discord.Embed(title="RCON Connection Required",
-                              description=f"Cannot reach the server via RCON: {verify.get('error')}",
-                              color=0xFF0000)
-        embed.set_footer(text="RCON connection required for KOTH events!")
-        await interaction.edit_original_response(embed=embed)
-        return None
+    if verify_rcon:
+        verify = await KothRconHelper.verify_connection(server_data)
+        if not verify['connected']:
+            embed = discord.Embed(title="RCON Connection Required",
+                                  description=f"Cannot reach the server via RCON: {verify.get('error')}",
+                                  color=0xFF0000)
+            embed.set_footer(text="RCON connection required for KOTH events!")
+            await interaction.edit_original_response(embed=embed)
+            return None
 
     # Load guild_data for kothEvents storage; create server entry if missing
     try:
@@ -4290,7 +4291,7 @@ class KothCog(commands.Cog):
         server: str
     ):
         await interaction.response.defer(ephemeral=False)
-        result = await _validate_server_and_rcon(interaction, server)
+        result = await _validate_server_and_rcon(interaction, server, verify_rcon=False)
         if not result:
             return
         await _join_execute_command(interaction, result['guild_data'], result['server'], event_name=KOTH_EVENT_NAME)

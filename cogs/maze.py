@@ -3855,7 +3855,7 @@ async def _test_gates_execute_command(interaction: discord.Interaction, guild_da
 # SHARED COMMAND HELPERS
 # ===========================================================================
 
-async def _validate_server_and_rcon(interaction: discord.Interaction, server_name: str) -> Optional[dict]:
+async def _validate_server_and_rcon(interaction: discord.Interaction, server_name: str, *, verify_rcon: bool = True) -> Optional[dict]:
     """Look up server from game_servers SQLite, verify RCON, load guild_data."""
     try:
         async with aiosqlite.connect(_GS_DB_PATH) as db:
@@ -3885,14 +3885,15 @@ async def _validate_server_and_rcon(interaction: discord.Interaction, server_nam
         'rcon_password': str(gs_row['rcon_password']),
     }
 
-    verify = await MazeRconHelper.verify_connection(server_data)
-    if not verify['connected']:
-        embed = discord.Embed(title="RCON Connection Required",
-                              description=f"Cannot reach the server via RCON: {verify.get('error')}",
-                              color=0xFF0000)
-        embed.set_footer(text="RCON connection required for Maze events!")
-        await interaction.edit_original_response(embed=embed)
-        return None
+    if verify_rcon:
+        verify = await MazeRconHelper.verify_connection(server_data)
+        if not verify['connected']:
+            embed = discord.Embed(title="RCON Connection Required",
+                                  description=f"Cannot reach the server via RCON: {verify.get('error')}",
+                                  color=0xFF0000)
+            embed.set_footer(text="RCON connection required for Maze events!")
+            await interaction.edit_original_response(embed=embed)
+            return None
 
     try:
         guild_data = await get_guild_data(str(interaction.guild_id), True, False) or {'servers': []}
@@ -4071,7 +4072,7 @@ class MazeCog(commands.Cog):
         server: str
     ):
         await interaction.response.defer(ephemeral=False)
-        result = await _validate_server_and_rcon(interaction, server)
+        result = await _validate_server_and_rcon(interaction, server, verify_rcon=False)
         if not result:
             return
         await _join_execute_command(interaction, result['guild_data'], result['server'], event_name=MAZE_EVENT_NAME)
