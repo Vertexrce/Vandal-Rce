@@ -25,7 +25,7 @@ from discord.ext import commands
 # ---------------------------------------------------------------------------
 import aiosqlite
 from helpers.database import get_guild_data, set_guild_data
-from helpers.rcon import register_console_listener
+from helpers.rcon import register_console_listener, is_nitrado_rce_mode
 from helpers.whos_online import is_player_online, get_online_players, get_sleeping_players
 from db import DB_PATH as _GS_DB_PATH
 # Note: game_servers is imported lazily inside functions to avoid circular imports.
@@ -464,14 +464,15 @@ class NuketownRconHelper:
         password = server_data.get('rcon_password', '')
         if not host or not port:
             return {'success': False, 'error': 'Missing RCON credentials in server_data'}
-        for attempt in range(1, retries + 1):
+        attempts = 1 if is_nitrado_rce_mode() else retries
+        for attempt in range(1, attempts + 1):
             try:
                 from cogs.game_servers import send_rcon_command as _gs_rcon
                 result = await _gs_rcon(host, int(port), password, command, timeout=10.0)
                 return {'success': True, 'result': result}
             except Exception as e:
                 last_error = str(e)
-            if attempt < retries:
+            if attempt < attempts:
                 await asyncio.sleep(attempt)
         return {'success': False, 'error': last_error}
 

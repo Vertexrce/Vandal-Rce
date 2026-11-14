@@ -1,5 +1,5 @@
 # cogs/console.py
-# Console — send raw RCON commands to a registered game server
+# Console — send WebRCON commands or prepare a Nitrado Live Console handoff
 #
 # /console server:<autocomplete> command:<text>   — slash command
 # !console <server_name> <command>                — prefix command
@@ -24,6 +24,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from db import DB_PATH
+from helpers.rcon import is_nitrado_rce_mode, NITRADO_RCE_MESSAGE
 
 try:
     from config import THEME_COLOR, THUMBNAIL_URL
@@ -98,90 +99,30 @@ async def _check_access_prefix(ctx: commands.Context, server_id: str) -> tuple[b
 # ── RCON send ─────────────────────────────────────────────────────────────────
 
 async def _rcon_send(host: str, port: int, password: str, command: str, timeout: float = 18.0) -> str:
-    try:
-        import websockets as _ws
-    except ImportError:
-        raise RuntimeError("`websockets` package is not installed on this server.")
+    """Use the shared provider-aware RCON sender."""
+    from cogs.game_servers import send_rcon_command
+    return await send_rcon_command(host, port, password, command, timeout=timeout)
 
-    # Rust WebRCON authenticates with the password in the URL path.
-    # Quote all reserved characters so they cannot change the URL structure.
-    url = f"ws://{host}:{port}/{quote(password, safe='')}"
-    connect_options = {
-        "open_timeout": 8,
-        "close_timeout": 0.5,
-        "ping_interval": None,
-    }
 
-    # websockets 15+ automatically uses system/environment proxies. Those
-    # proxies may reject raw game-server WebSocket upgrades with HTTP 501.
-    # Older supported versions don't have this option and don't auto-proxy.
-    try:
-        if "proxy" in inspect.signature(_ws.connect).parameters:
-            connect_options["proxy"] = None
-    except (TypeError, ValueError):
-        pass
-
-    try:
-        async with asyncio.timeout(timeout):
-            for attempt in range(2):
-                try:
-                    async with _ws.connect(url, **connect_options) as ws:
-                        payload = {"Identifier": 1, "Message": command, "Name": "WebRcon"}
-                        await ws.send(json.dumps(payload))
-
-                        try:
-                            # Many Rust RCON commands don't return a response.
-                            raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
-                        except asyncio.TimeoutError:
-                            return "Command sent (no response received)."
-
-                        # The command is already sent; don't reconnect and risk sending
-                        # it twice just because the response is unexpected.
-                        try:
-                            data = json.loads(raw)
-                        except (json.JSONDecodeError, TypeError):
-                            return str(raw)[:1000] or "Command sent."
-
-                        if isinstance(data, dict):
-                            return str(data.get("Message") or "Command sent.")
-                        return str(data)[:1000] or "Command sent."
-                except (TimeoutError, OSError):
-                    # Only retry failures while opening the socket. The command
-                    # has not been sent yet, so retrying cannot execute it twice.
-                    if attempt == 0:
-                        await asyncio.sleep(0.5)
-                        continue
-                    raise
-    except Exception as exc:
-        if isinstance(exc, TimeoutError):
-            raise RuntimeError(
-                f"Rust WebRCON handshake timed out at {host}:{port} after two attempts. "
-                f"The game server can be online while its RCON endpoint is unreachable. "
-                f"Verify this is the WebRCON port (not the game/query port), enable "
-                f"`+rcon.web 1`, and allow inbound TCP from the bot host in the "
-                f"server firewall/provider panel."
-            ) from exc
-        response = getattr(exc, "response", None)
-        status = (
-            getattr(response, "status_code", None)
-            or getattr(response, "status", None)
-            or getattr(exc, "status_code", None)
-        )
-        if status:
-            if int(status) == 501:
-                raise RuntimeError(
-                    f"RCON endpoint rejected the WebSocket upgrade (HTTP 501) "
-                    f"at {host}:{port}. Verify this is the Rust RCON host and "
-                    f"port, Rust is configured with `+rcon.web 1`, and any "
-                    f"server-side proxy forwards WebSocket upgrades."
-                ) from exc
-            raise RuntimeError(
-                f"RCON WebSocket handshake was rejected (HTTP {status}) "
-                f"at {host}:{port}. Check the RCON host, port, and password."
-            ) from exc
-        raise RuntimeError(
-            f"Could not connect to Rust WebRCON at {host}:{port}: {exc}"
-        ) from exc
+def _manual_console_embed(server_name: str, commands: list[str], guild=None) -> discord.Embed:
+    """Prepare copy-ready commands; this embed never claims they were executed."""
+    safe_commands = [command.replace("```", "ˋˋˋ") for command in commands]
+    body = "\n".join(safe_commands)
+    if len(body) > 3500:
+        body = body[:3490] + "\n…"
+    embed = discord.Embed(
+        title="📋 Ready for Nitrado Live Console",
+        description=(
+            "**Not executed.** Nitrado Rust Console Edition does not expose external RCON. "
+            "Copy these commands into your server's **Live Console** in the Nitrado panel.\n\n"
+            f"```\n{body}\n```"
+        ),
+        color=THEME_COLOR,
+    )
+    embed.add_field(name="Server", value=server_name, inline=True)
+    embed.set_footer(text="Manual handoff • No command was sent by the bot")
+    embed.timestamp = discord.utils.utcnow()
+    return embed
 
 
 # ── Embed helpers ─────────────────────────────────────────────────────────────
@@ -376,7 +317,7 @@ class ConsoleCog(commands.Cog):
 
     # ── /console — slash command ───────────────────────────────────────────────
 
-    @app_commands.command(name="console", description="Send a raw console command to a game server.")
+    @app_commands.command(name="console", description="Send or prepare a console command for a game server.")
     @app_commands.describe(
         server  = "The game server to target",
         command = "The console command to send",
@@ -416,6 +357,13 @@ class ConsoleCog(commands.Cog):
         # Split on newlines or semicolons — always use the numbered embed
         raw_parts = command.splitlines() if "\n" in command else command.split(";")
         cmds = [c.strip() for c in raw_parts if c.strip()]
+
+        if is_nitrado_rce_mode():
+            return await inter.followup.send(
+                embed=_manual_console_embed(server_name, cmds, inter.guild),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
         results: list[tuple[str, str | None]] = []
         for cmd in cmds:
@@ -480,6 +428,12 @@ class ConsoleCog(commands.Cog):
         host        = str(server_row["rcon_host"])
         port        = int(server_row["rcon_port"])
         password    = str(server_row["rcon_password"])
+
+        if is_nitrado_rce_mode():
+            return await ctx.send(
+                embed=_manual_console_embed(server_name, cmds, ctx.guild),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
         # Send immediate feedback
         msg = await ctx.send(embed=discord.Embed(
