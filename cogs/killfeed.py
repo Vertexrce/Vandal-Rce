@@ -1,5 +1,5 @@
 # cogs/killfeed.py  (FIXED)
-# Kill Feed Cog — WebSocket listener for providers with a supported RCON feed
+# Kill Feed Cog — persistent WebSocket listener
 #
 # COLOR FIX:
 #   The old killfeed_color table was created with a NOT NULL DEFAULT 10053222
@@ -32,7 +32,6 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from cogs.game_servers import send_rcon_command
-from helpers.rcon import is_nitrado_rce_mode
 from db import DB_PATH
 try:
     from config import THEME_COLOR, THUMBNAIL_URL, SERVER_NAME
@@ -967,18 +966,6 @@ class KillFeedCog(commands.Cog):
         await self.bot.wait_until_ready()
 
     async def _refresh_listeners(self):
-        if is_nitrado_rce_mode():
-            for key, task in list(self._listeners.items()):
-                stop_event = self._stop_events.get(key)
-                if stop_event:
-                    stop_event.set()
-                task.cancel()
-            self._listeners.clear()
-            self._stop_events.clear()
-            if not getattr(self, "_nitrado_notice_logged", False):
-                log.info("[KillFeed] Live kill events are disabled: Nitrado Rust Console Edition has no external RCON feed")
-                self._nitrado_notice_logged = True
-            return
         try:
             rows = await _fetchall(
                 "SELECT guild_id, server_id, rcon_host, rcon_port, rcon_password FROM game_servers"

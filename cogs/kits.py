@@ -28,7 +28,6 @@ from discord import app_commands
 from discord.ext import commands
 
 from db import DB_PATH
-from helpers.rcon import is_nitrado_rce_mode, NITRADO_RCE_MESSAGE
 
 
 # ── Logging ───────────────────────────────────────────────────────────────────
@@ -450,11 +449,10 @@ async def _rcon(bot, server_id: str, cmd: str) -> Tuple[bool, str]:
 
 async def send_rcon(bot, server_id: str, cmd: str) -> Tuple[bool, str]:
     """
-    Delegates to the shared provider-aware sender. Nitrado RCE has no external
-    RCON feed, so return the documented limitation without probing sockets.
+    Delegates to the bot's central RCON sender if available,
+    otherwise falls back to a direct Rust WebSocket RCON connection
+    using credentials stored in the game_servers table.
     """
-    if is_nitrado_rce_mode():
-        return False, NITRADO_RCE_MESSAGE
     if hasattr(bot, "send_rcon"):
         return await bot.send_rcon(server_id, cmd)
     if hasattr(bot, "rcon_send"):
@@ -469,8 +467,7 @@ async def _direct_rcon(server_id: str, cmd: str) -> Tuple[bool, str]:
     game_servers row -- tries the most common column-name patterns so
     this works regardless of how your servers table was originally set up.
     """
-    if is_nitrado_rce_mode():
-        return False, NITRADO_RCE_MESSAGE
+    import aiohttp
 
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
@@ -509,12 +506,20 @@ async def _direct_rcon(server_id: str, cmd: str) -> Tuple[bool, str]:
     if not password:
         return False, "No RCON password found in server record (check rcon_password / password column)"
 
-    if is_nitrado_rce_mode():
-        return False, NITRADO_RCE_MESSAGE
+    url = f"ws://{host}:{port}/{password}"
     try:
-        from cogs.game_servers import send_rcon_command
-        result = await send_rcon_command(str(host), int(port), str(password), cmd, timeout=5.0)
-        return True, result
+        timeout = aiohttp.ClientTimeout(total=5)
+        async with aiohttp.ClientSession() as session:
+            async with session.ws_connect(url, timeout=timeout) as ws:
+                payload = json.dumps({"Identifier": 1, "Message": cmd, "Name": "WebRcon"})
+                await ws.send_str(payload)
+                async for msg in ws:
+                    if msg.type == aiohttp.WSMsgType.TEXT:
+                        data = json.loads(msg.data)
+                        return True, data.get("Message", "")
+                    if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                        break
+        return False, "RCON connection closed without a response"
     except Exception as exc:
         log.error("[Kits] Direct RCON failed for server_id=%s: %s", server_id, exc)
         return False, str(exc)
@@ -720,9 +725,6 @@ class KitsCog(commands.Cog):
         self._rcon_listener_tasks.clear()
 
     async def _start_rcon_listeners(self) -> None:
-        if is_nitrado_rce_mode():
-            log.info("[Kits] In-game QuickChat triggers are unavailable without an external RCON feed")
-            return
         try:
             rows = await get_all_server_connection_rows()
         except Exception as exc:
