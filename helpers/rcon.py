@@ -2,9 +2,13 @@
 # Console-listener registry + thin RCON send wrapper.
 #
 # IMPORTANT: this module does NOT open its own RCON/WebSocket connections.
-# On Nitrado Rust Console Edition there is no external RCON feed, so live
-# console listeners and RCON-driven event automation are unavailable. On other
-# providers, commands are delegated to cogs/game_servers.py.
+# Sending commands is already handled by cogs/game_servers.py
+# (send_rcon_command), and console *output* is already streamed by
+# cogs/logs.py's persistent per-server WebSocket listener. Rather than open a
+# second competing connection to the same game server, logs.py forwards every
+# raw console line it receives into emit_console_message() below, which then
+# fans it out to whatever registers via register_console_listener() (e.g.
+# koth.py / nuketown.py's coordinate + death-event parsers).
 #
 # Public API:
 #   register_console_listener(callback)                         -- subscribe
@@ -15,26 +19,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from typing import Awaitable, Callable, List, Optional
 
 log = logging.getLogger("helpers.rcon")
-
-# Rust Console Edition on Nitrado does not expose external WebRCON. Keep this
-# default explicit for this project; set RUST_CONSOLE_PROVIDER=other_rcon only
-# when the server host actually supplies a compatible WebRCON endpoint.
-RCON_PROVIDER = os.getenv("RUST_CONSOLE_PROVIDER", "nitrado_rce").strip().lower()
-NITRADO_RCE_MESSAGE = (
-    "Nitrado Rust Console Edition does not provide external RCON/WebSocket "
-    "command access. This bot cannot execute in-game commands or receive live "
-    "console events from that server. Use Nitrado's Live Console manually. "
-    "For a different host that explicitly supports WebRCON, set "
-    "RUST_CONSOLE_PROVIDER=other_rcon."
-)
-
-
-def is_nitrado_rce_mode() -> bool:
-    return RCON_PROVIDER in {"nitrado", "nitrado_rce", "rce"}
 
 _console_listeners: List[Callable] = []
 
@@ -46,8 +33,10 @@ def register_console_listener(callback: Callable) -> None:
 
 async def emit_console_message(guild_id, server_id, message: str) -> None:
     """
-    Call this whenever a raw console line arrives from a supported RCON feed.
-    Nitrado Rust Console Edition does not provide such an external feed.
+    Call this whenever a raw console line arrives from a real RCON connection.
+    cogs/logs.py's persistent listener calls this for every line it reads, so
+    all registered listeners see the same live feed instead of each cog
+    opening its own competing connection to the game server.
     """
     for cb in list(_console_listeners):
         try:
@@ -72,11 +61,9 @@ class _RconConnection:
 
     @property
     def is_connected(self) -> bool:
-        return bool(self.host and self.port and not is_nitrado_rce_mode())
+        return bool(self.host and self.port)
 
     async def send_command(self, command: str, timeout: float = 10.0):
-        if is_nitrado_rce_mode():
-            raise RuntimeError(NITRADO_RCE_MESSAGE)
         from cogs.game_servers import send_rcon_command as _gs_rcon
         return await _gs_rcon(self.host, int(self.port), self.password, command, timeout=timeout)
 
