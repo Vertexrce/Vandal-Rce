@@ -23,5 +23,5 @@ _domain       = os.getenv("REPLIT_DEV_DOMAIN", "")
 THUMBNAIL_URL = (
     f"https://{_domain}/api/assets/raze-r.gif"
     if _domain
-    else "https://cdn.discordapp.com/banners/1475232515211006003/29b8e465618aa8f6af56a479e3f17e39.webp?size=480"
+    else "https://cdn.discordapp.com/icons/1565095830560575508/436dd8bc7d640e783b749f70ece4cc6d.webp?size=1024"
 )
