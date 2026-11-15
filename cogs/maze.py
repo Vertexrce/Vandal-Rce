@@ -202,7 +202,8 @@ class MazeStateManager:
                     listener = lobj; matched_key = lkey; break
         if not listener:
             return False
-        is_respawn = any(kw in message for kw in ('has entered the game', 'joined', 'connected'))
+        lower_message = str(message or '').lower()
+        is_respawn = any(kw in lower_message for kw in ('has entered the game', 'joined', 'connected'))
         if not is_respawn:
             return False
         try:
@@ -246,7 +247,8 @@ class MazeStateManager:
 
     def extract_base_gamertag(self, gamertag: str) -> str:
         clean = gamertag.lower().strip()
-        clean = re.sub(r'\s*\[[^\]]+\]\s*', '', clean).strip()
+        # Replace platform/ID tags with a space so adjacent words do not merge.
+        clean = re.sub(r'\s*\[[^\]]+\]\s*', ' ', clean).strip()
         clean = re.sub(r'\s*\([^)]+\)\s*', '', clean).strip()
         clean = re.sub(r'^\*\s*log:\s*', '', clean)
         clean = re.sub(r'["\']', '', clean)
@@ -2920,6 +2922,36 @@ async def _restart_maze_interval_system(guild: discord.Guild, server_data: dict,
 # Background teleport helper (used by /maze join)
 # ---------------------------------------------------------------------------
 
+async def _background_maze_join_zorp(
+    guild_id: str,
+    server_id: str,
+    clan: str,
+    event_name: str,
+    server_data: dict,
+) -> None:
+    """Apply the optional first-clan-member zone effect without delaying /maze join."""
+    try:
+        zone = await _zorp_get_clan_zone(int(guild_id), server_id, clan)
+        if not zone:
+            return
+        await _zorp_set_purple(server_data, clan)
+        data = await get_guild_data(guild_id, True, False)
+        server_index = next(
+            (i for i, item in enumerate(data.get('servers', [])) if item.get('serverId') == server_id),
+            -1,
+        )
+        if server_index == -1:
+            return
+        event_data = data['servers'][server_index].get('mazeEvents', {}).get(event_name, {})
+        purpled = event_data.setdefault('zorpPurpledClans', [])
+        if clan not in purpled:
+            purpled.append(clan)
+        data['servers'][server_index]['mazeEvents'][event_name] = event_data
+        await set_guild_data(guild_id, data, False)
+    except Exception as exc:
+        logger.error(f'[Maze Zorp] Error on background join for {clan}: {exc}')
+
+
 async def _background_join_teleport(
     guild: discord.Guild,
     server_data: dict,
@@ -2927,10 +2959,22 @@ async def _background_join_teleport(
     event_name: str,
     assigned_spawn: dict,
     kit_name: str,
+    interaction: Optional[discord.Interaction] = None,
 ) -> None:
     """Kill → wait for respawn event → teleport → give kit, all in a background task.
     Decouples the heavy RCON sequence from the Discord interaction so /maze join
     responds instantly while the actual teleport happens reliably."""
+
+    async def _set_status(title: str, description: str, color: int) -> None:
+        if interaction is None:
+            return
+        try:
+            await interaction.edit_original_response(
+                embed=discord.Embed(title=title, description=description, color=color)
+            )
+        except Exception as status_error:
+            logger.error(f'[Maze Join BG] Could not update join status: {status_error}')
+
     try:
         server_id = server_data.get('serverId')
         guild_id  = str(guild.id)
@@ -2943,21 +2987,42 @@ async def _background_join_teleport(
             'future':   respawn_future,
         })
 
-        kill_result = await MazeRconHelper.kill_player(server_data, gamertag)
-        logger.log(f'[Maze Join BG] Kill {gamertag}: success={kill_result.get("success")}')
+        try:
+            kill_result = await MazeRconHelper.kill_player(server_data, gamertag)
+            logger.log(f'[Maze Join BG] Kill {gamertag}: success={kill_result.get("success")}')
+            if not kill_result.get('success'):
+                error = kill_result.get('error') or 'The server did not accept the kill command.'
+                await _set_status(
+                    '❌ Respawn Sequence Failed',
+                    f'Could not start the respawn sequence for **{gamertag}**.\n`{error}`',
+                    0xFF0000,
+                )
+                return
 
-        if kill_result['success']:
+            await _set_status(
+                '⏳ Waiting for Player to Respawn',
+                f'**{gamertag}** was sent into the respawn sequence. '
+                'I’ll teleport you to your assigned spawn and give your kit after the server confirms your respawn.',
+                0xFFFF00,
+            )
             try:
-                # Wait up to 12 s for the console respawn event.
                 await asyncio.wait_for(asyncio.shield(respawn_future), timeout=12.0)
-                await asyncio.sleep(1.0)   # small settle buffer after respawn
+                await _set_status(
+                    '📍 Respawn Confirmed — Teleporting',
+                    f'**{gamertag}** respawned. Teleporting you to your assigned spawn now...',
+                    0x3498DB,
+                )
+                await asyncio.sleep(1.0)
             except asyncio.TimeoutError:
-                # Sleeping-bag respawn fires no console event — proceed anyway.
+                # Sleeping-bag respawns can omit the console event; keep the existing fallback.
+                await _set_status(
+                    '⏳ Respawn Not Confirmed Yet',
+                    'The server has not sent a respawn line yet. I’m continuing the existing fallback and will try the teleport.',
+                    0xE67E22,
+                )
                 await asyncio.sleep(2.0)
-        else:
-            await asyncio.sleep(2.5)
-
-        state_manager.remove_respawn_listener(server_id, gamertag)
+        finally:
+            state_manager.remove_respawn_listener(server_id, gamertag)
 
         # Teleport — retry once on failure.
         tp_result = await MazeRconHelper.teleport_player(server_data, gamertag, spawn_coords)
@@ -2966,10 +3031,34 @@ async def _background_join_teleport(
             tp_result = await MazeRconHelper.teleport_player(server_data, gamertag, spawn_coords)
         logger.log(f'[Maze Join BG] TP {gamertag}: success={tp_result.get("success")}')
 
-        # Give kit after a short settle delay.
-        if tp_result['success']:
+        if not tp_result.get('success'):
+            error = tp_result.get('error') or 'The server did not confirm the teleport.'
+            await _set_status(
+                '❌ Teleport Failed',
+                f'Could not teleport **{gamertag}** to the assigned spawn.\n`{error}`',
+                0xFF0000,
+            )
+        else:
+            await _set_status(
+                '🎒 Teleported — Giving Kit',
+                f'**{gamertag}** reached the assigned spawn. Giving **{kit_name}** now...',
+                0x3498DB,
+            )
             await asyncio.sleep(0.5)
-            await MazeRconHelper.give_kit(server_data, gamertag, kit_name)
+            kit_result = await MazeRconHelper.give_kit(server_data, gamertag, kit_name)
+            if kit_result.get('success'):
+                await _set_status(
+                    '✅ Joined Maze!',
+                    f'**{gamertag}** has joined the Maze event and received **{kit_name}**.',
+                    0x00FF00,
+                )
+            else:
+                error = kit_result.get('error') or 'The server did not confirm the kit command.'
+                await _set_status(
+                    '⚠️ Teleported — Kit Failed',
+                    f'**{gamertag}** was teleported, but kit **{kit_name}** failed.\n`{error}`',
+                    0xE67E22,
+                )
 
         # Refresh state and update the embed.
         try:
@@ -2992,6 +3081,11 @@ async def _background_join_teleport(
         pass
     except Exception as exc:
         logger.error(f'[Maze Join BG] Error for {gamertag}: {exc}')
+        await _set_status(
+            '❌ Maze Join Failed',
+            f'The join sequence failed for **{gamertag}**.\n`{exc}`',
+            0xFF0000,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -3098,17 +3192,18 @@ async def _join_execute_command(interaction: discord.Interaction, guild_data: di
                     re_spawn = spawn_points[re_idx] if re_idx < len(spawn_points) else None
                     kit_name = maze_event.get('kit', 'KOTH')
                     await interaction.edit_original_response(embed=discord.Embed(
-                        title="🔄 Re-teleporting to Spawn",
+                        title="⏳ Rejoining Maze...",
                         description=(
-                            f"You're already registered! Re-teleporting **{gamertag}** "
-                            f"to Spawn **{re_idx + 1}**..."
+                            f"**{gamertag}** is starting the respawn sequence. "
+                            "I’ll wait for the server to confirm your respawn before teleporting you and giving your kit."
                         ),
-                        color=0x00FFFF,
+                        color=0xFFFF00,
                     ))
                     if re_spawn and re_spawn.get('coordinates'):
                         asyncio.create_task(
                             _background_join_teleport(
-                                guild, fresh_server_data, gamertag, event_name, re_spawn, kit_name
+                                guild, fresh_server_data, gamertag, event_name, re_spawn, kit_name,
+                                interaction=interaction,
                             )
                         )
                     return
@@ -3221,55 +3316,43 @@ async def _join_execute_command(interaction: discord.Interaction, guild_data: di
             await set_guild_data(guild_id, fresh_guild_data, False)
             logger.log(f"[Maze Join] {user_id} ({gamertag}) registered at spawn {assigned_spawn_index + 1}")
 
-        # Zorp: first member of this clan to join turns their zone purple (in-event protection)
+        # Apply the optional zone effect after the Discord response, not on the join path.
         if is_new_clan:
-            try:
-                _zorp_zone = await _zorp_get_clan_zone(int(guild_id), server_id, clan)
-                if _zorp_zone:
-                    await _zorp_set_purple(server_data, clan)
-                    _zd = await get_guild_data(guild_id, True, False)
-                    _zi = next((i for i, s in enumerate(_zd.get('servers', [])) if s.get('serverId') == server_id), -1)
-                    if _zi != -1:
-                        _ze = _zd['servers'][_zi].get('mazeEvents', {}).get(event_name, {})
-                        _purpled = _ze.setdefault('zorpPurpledClans', [])
-                        if clan not in _purpled:
-                            _purpled.append(clan)
-                        _zd['servers'][_zi]['mazeEvents'][event_name] = _ze
-                        await set_guild_data(guild_id, _zd, False)
-            except Exception as _ze2:
-                logger.error(f"[Maze Zorp] Error on join purple: {_ze2}")
+            asyncio.create_task(
+                _background_maze_join_zorp(guild_id, server_id, clan, event_name, fresh_server_data)
+            )
 
-        # ── Lock released — respond to Discord immediately ───────────────────
-
-        success_embed = discord.Embed(
-            title="✅ Successfully Joined!",
+        # ── Lock released — report immediately, then finish the game work in background ──
+        waiting_embed = discord.Embed(
+            title="⏳ Joining Maze...",
             description=(
-                "You've joined the **Maze** event! "
-                "Teleporting you to your spawn now..."
+                f"**{gamertag}** is registered. Starting the respawn sequence now; "
+                "I’ll wait for the server to confirm your respawn before teleporting you and giving your kit."
             ),
-            color=0xFF0000,
+            color=0xFFFF00,
             timestamp=datetime.now(timezone.utc),
         )
-        success_embed.add_field(name='Clan',        value=clan,                        inline=True)
-        success_embed.add_field(name='Spawn Point', value=str(assigned_spawn_index + 1), inline=True)
-        success_embed.add_field(name='Kit',         value=kit_name,                    inline=True)
-        success_embed.add_field(name='Status',      value='Teleporting...',             inline=True)
+        waiting_embed.add_field(name='Clan',        value=clan,                        inline=True)
+        waiting_embed.add_field(name='Spawn Point', value=str(assigned_spawn_index + 1), inline=True)
+        waiting_embed.add_field(name='Kit',         value=kit_name,                    inline=True)
+        waiting_embed.add_field(name='Status',      value='Waiting for respawn',        inline=True)
         if maze_event.get('teamLimit'):
             clan_count = len([
                 p for p in maze_event['participants']
                 if p.get('clan') == clan and p.get('gamertag')
             ])
-            success_embed.add_field(
+            waiting_embed.add_field(
                 name='Team Status',
                 value=f"{clan_count}/{maze_event['teamLimit']} players",
                 inline=True,
             )
-        await interaction.edit_original_response(embed=success_embed)
+        await interaction.edit_original_response(embed=waiting_embed)
 
         # Background: kill → respawn wait → tp → kit → embed update.
         asyncio.create_task(
             _background_join_teleport(
-                guild, fresh_server_data, gamertag, event_name, assigned_spawn, kit_name
+                guild, fresh_server_data, gamertag, event_name, assigned_spawn, kit_name,
+                interaction=interaction,
             )
         )
 

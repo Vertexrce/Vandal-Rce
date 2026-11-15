@@ -260,7 +260,11 @@ class KothStateManager:
                     listener = lobj; matched_key = lkey; break
         if not listener:
             return False
-        is_respawn = any(kw in message for kw in ('has entered the game', 'joined', 'connected'))
+        lower_message = str(message or '').lower()
+        is_respawn = any(
+            kw in lower_message
+            for kw in ('has entered the game', 'joined', 'connected', 'respawned', 'has spawned', ' spawned')
+        )
         if not is_respawn:
             return False
         try:
@@ -304,7 +308,8 @@ class KothStateManager:
 
     def extract_base_gamertag(self, gamertag: str) -> str:
         clean = gamertag.lower().strip()
-        clean = re.sub(r'\s*\[[^\]]+\]\s*', '', clean).strip()
+        # Replace platform/ID tags with a space so adjacent words do not merge.
+        clean = re.sub(r'\s*\[[^\]]+\]\s*', ' ', clean).strip()
         clean = re.sub(r'\s*\([^)]+\)\s*', '', clean).strip()
         clean = re.sub(r'^\*\s*log:\s*', '', clean)
         clean = re.sub(r'["\']', '', clean)
@@ -1368,6 +1373,19 @@ async def _handle_death_event(guild_id: str, server_id: str, message: str) -> bo
 
 async def _handle_console_message(guild_id: str, server_id: str, message: str) -> None:
     try:
+        # Resolve pending join respawns from player-entry console lines.
+        # Capture the player name before bracketed platform/SteamID suffixes.
+        _re_entered = re.compile(
+            r'^"?([^"\[]+)"?(?:\[[\S]*\])?\s+(?:has entered the game|joined|connected)',
+            re.IGNORECASE,
+        )
+        _m = _re_entered.match(message)
+        if _m:
+            state_manager.handle_player_respawn(server_id, _m.group(1).strip(), message)
+        else:
+            first_token = (message.split() or [''])[0].strip('"')
+            state_manager.handle_player_respawn(server_id, first_token, message)
+
         # Check for kill/death events in every console message
         await _handle_death_event(guild_id, server_id, message)
 
@@ -3092,6 +3110,7 @@ JOIN_GRACE_PERIOD_MS = 3000
 # ---------------------------------------------------------------------------
 
 async def _background_join_teleport(
+    interaction: discord.Interaction,
     guild: discord.Guild,
     server_data: dict,
     gamertag: str,
@@ -3107,53 +3126,131 @@ async def _background_join_teleport(
     /koth join can therefore acknowledge and register the player immediately."""
     guild_id = str(guild.id)
     server_id = server_data.get('serverId')
+
+    async def _set_status(title: str, description: str, color: int) -> None:
+        try:
+            await interaction.edit_original_response(
+                embed=discord.Embed(title=title, description=description, color=color)
+            )
+        except Exception as status_error:
+            logger.error(f"[Koth BG TP] Could not update join status: {status_error}")
+
     try:
-        # Register before issuing kill so a fast respawn message cannot be missed.
-        _loop = asyncio.get_running_loop()
-        _resp_future = _loop.create_future()
-
-        async def _resp_timeout():
-            await asyncio.sleep(4)
-            if not _resp_future.done():
-                _resp_future.set_result(False)
-
-        _timeout_task = asyncio.create_task(_resp_timeout())
+        # Register before killing so a fast server event cannot be missed.
+        _resp_future = asyncio.get_running_loop().create_future()
         state_manager.add_respawn_listener(server_id, {
             'gamertag': gamertag.lower().strip(),
             'originalGamertag': gamertag,
             'future': _resp_future,
-            'timeout_task': _timeout_task,
             'userId': user_id,
             'createdAt': time.time() * 1000,
         })
-        kill_result = await KothRconHelper.kill_player(server_data, gamertag)
-        if not kill_result['success']:
-            logger.error(f"[Koth BG TP] Kill failed for {gamertag}: {kill_result.get('error')}")
         try:
-            await _resp_future
-        except Exception:
-            pass
-        _timeout_task.cancel()
-        state_manager.remove_respawn_listener(server_id, gamertag)
+            kill_result = await KothRconHelper.kill_player(server_data, gamertag)
+            if not kill_result.get('success'):
+                error = kill_result.get('error') or 'The server did not accept the kill command.'
+                logger.error(f"[Koth BG TP] Kill failed for {gamertag}: {error}")
+                await _set_status(
+                    "❌ Respawn Sequence Failed",
+                    f"Could not start the respawn sequence for **{gamertag}**.\n`{error}`",
+                    0xFF0000,
+                )
+                return
 
-        # Teleport to assigned spawn
+            await _set_status(
+                "⏳ Waiting for Player to Respawn",
+                f"**{gamertag}** was sent into the respawn sequence. "
+                "Once the server confirms your respawn, I’ll teleport you to your assigned spawn and give your kit.",
+                0xFFFF00,
+            )
+            try:
+                respawned = await asyncio.wait_for(
+                    asyncio.shield(_resp_future),
+                    timeout=90.0,
+                )
+            except asyncio.TimeoutError:
+                respawned = False
+
+            if not respawned:
+                logger.error(f"[Koth BG TP] Respawn was not confirmed for {gamertag} within 90s")
+                await _set_status(
+                    "❌ Respawn Not Detected",
+                    f"The server did not confirm **{gamertag}** respawning within 90 seconds. "
+                    "Teleport and kit were skipped; please try joining again.",
+                    0xFF0000,
+                )
+                return
+        finally:
+            state_manager.remove_respawn_listener(server_id, gamertag)
+
+        await _set_status(
+            "📍 Respawn Confirmed — Teleporting",
+            f"**{gamertag}** respawned. Teleporting you to **Spawn {assigned_spawn + 1}** now...",
+            0x3498DB,
+        )
         tp_result = await KothRconHelper.teleport_player(server_data, gamertag, spawn_coords)
         if not tp_result.get('success'):
-            logger.error(f"[Koth BG TP] Teleport failed for {gamertag}: {tp_result.get('error')}")
+            error = tp_result.get('error') or 'The server did not confirm the teleport.'
+            logger.error(f"[Koth BG TP] Teleport failed for {gamertag}: {error}")
+            await _set_status(
+                "❌ Teleport Failed",
+                f"**{gamertag}** respawned, but teleport to **Spawn {assigned_spawn + 1}** failed.\n`{error}`",
+                0xFF0000,
+            )
+            return
 
-        # Give kit after a short settle delay
-        if tp_result.get('success'):
-            await asyncio.sleep(0.5)
-            await KothRconHelper.give_kit(server_data, gamertag, kit_name)
-            # In-game join announce
+        await _set_status(
+            "🎒 Teleported — Giving Kit",
+            f"**{gamertag}** reached Spawn {assigned_spawn + 1}. Giving **{kit_name}** now...",
+            0x3498DB,
+        )
+        await asyncio.sleep(0.5)
+        kit_result = await KothRconHelper.give_kit(server_data, gamertag, kit_name)
+        if not kit_result.get('success'):
+            error = kit_result.get('error') or 'The server did not confirm the kit command.'
+            logger.error(f"[Koth BG TP] Kit failed for {gamertag}: {error}")
+            await _set_status(
+                "⚠️ Teleported — Kit Failed",
+                f"**{gamertag}** was teleported to **Spawn {assigned_spawn + 1}**, "
+                f"but kit **{kit_name}** failed.\n`{error}`",
+                0xE67E22,
+            )
+            return
+
+        await _set_status(
+            "✅ Joined KOTH!",
+            f"**{gamertag}** has joined!\n\n**Clan:** {clan}\n**Spawn:** {assigned_spawn + 1}\n"
+            f"**Kit:** {kit_name}\n\nGood luck!",
+            0x00FF00,
+        )
+        try:
+            await interaction.followup.send(
+                embed=discord.Embed(
+                    description=f"☢️ **{gamertag}** ({clan}) joined **Koth**! Spawn: **{assigned_spawn + 1}**",
+                    color=0x00FF00,
+                ),
+                ephemeral=False,
+            )
+        except Exception as _fa:
+            logger.error(f"[Koth Join] Public announcement failed: {_fa}")
             try:
-                await KothRconHelper.announce(
-                    server_data,
-                    f'<color=yellow><b><size=40>[KOTH]</size></b></color>'
-                    f' <size=35>{gamertag} ({clan}) has joined Koth!</size>'
+                await interaction.channel.send(
+                    embed=discord.Embed(
+                        description=f"☢️ **{gamertag}** ({clan}) joined **Koth**! Spawn: **{assigned_spawn + 1}**",
+                        color=0x00FF00,
+                    )
                 )
-            except Exception:
-                pass
+            except Exception as _fa2:
+                logger.error(f"[Koth Join] Fallback channel announce also failed: {_fa2}")
+
+        try:
+            await KothRconHelper.announce(
+                server_data,
+                f'<color=yellow><b><size=40>[KOTH]</size></b></color>'
+                f' <size=35>{gamertag} ({clan}) has joined Koth!</size>'
+            )
+        except Exception as _announce_error:
+            logger.error(f"[Koth BG TP] In-game join announce failed: {_announce_error}")
 
         # Zorp: first clan member to join turns their zone purple
         if is_new_clan:
@@ -3191,32 +3288,11 @@ async def _background_join_teleport(
     except Exception as _e:
         logger.error(f"[Koth BG TP] Unhandled error for {gamertag}: {_e}")
         logger.error(traceback.format_exc())
-
-async def _background_rejoin_teleport(
-    server_data: dict,
-    gamertag: str,
-    spawn_coords: dict,
-    kit_name: str,
-) -> None:
-    """Kill → wait 4 s for respawn → teleport + kit, for a player re-joining during countdown."""
-    try:
-        await KothRconHelper.kill_player(server_data, gamertag)
-        await asyncio.sleep(4)
-        tp_result = await KothRconHelper.teleport_player(server_data, gamertag, spawn_coords)
-        if tp_result.get('success'):
-            await asyncio.sleep(0.5)
-            await KothRconHelper.give_kit(server_data, gamertag, kit_name)
-            try:
-                await KothRconHelper.announce(
-                    server_data,
-                    f'<color=yellow><b><size=40>[KOTH]</size></b></color>'
-                    f' <size=35>{gamertag} re-joined Koth!</size>'
-                )
-            except Exception:
-                pass
-    except Exception as _e:
-        logger.error(f"[Koth Rejoin] Error for {gamertag}: {_e}")
-
+        await _set_status(
+            "❌ KOTH Join Failed",
+            f"The join sequence failed for **{gamertag}**.\n`{_e}`",
+            0xFF0000,
+        )
 
 async def _join_execute_command(interaction: discord.Interaction, guild_data: dict, server_data: dict,
                                 event_name: str = KOTH_EVENT_NAME) -> None:
@@ -3311,16 +3387,17 @@ async def _join_execute_command(interaction: discord.Interaction, guild_data: di
                 )
                 if existing_p and existing_p.get('spawnCoordinates'):
                     await interaction.edit_original_response(embed=discord.Embed(
+                        title="⏳ Rejoining KOTH...",
                         description=(
-                            f"♻️ **{gamertag}** — re-teleporting you to Spawn "
-                            f"{existing_p.get('assignedSpawn', 0) + 1}!"
+                            f"**{gamertag}** is starting the respawn sequence. "
+                            "I’ll wait for the server to confirm your respawn before teleporting you and giving your kit."
                         ),
-                        color=0x00FF00,
+                        color=0xFFFF00,
                     ))
-                    asyncio.create_task(_background_rejoin_teleport(
-                        server_data, gamertag,
-                        existing_p['spawnCoordinates'],
-                        koth_event.get('kit', 'KOTH'),
+                    asyncio.create_task(_background_join_teleport(
+                        interaction, guild, server_data, gamertag, clan, event_name,
+                        existing_p.get('assignedSpawn', 0), existing_p['spawnCoordinates'],
+                        koth_event.get('kit', 'KOTH'), user_id, False,
                     ))
                     return
             await interaction.edit_original_response(embed=discord.Embed(description=f"You are already registered for this event as `{gamertag}`!", color=0xFF0000))
@@ -3418,44 +3495,23 @@ async def _join_execute_command(interaction: discord.Interaction, guild_data: di
             _ld['servers'][server_index]['kothEvents'][event_name] = _le
             await set_guild_data(guild_id, _ld, False)
 
-        # ── Respond to Discord immediately — no RCON call blocks this ──────────
+        # ── Respond before starting the slow kill/respawn/RCON sequence ────────
         kit_name = koth_event.get('kit', 'KOTH')
-        success_embed = discord.Embed(
-            title="☢️ Joined Koth!",
+        waiting_embed = discord.Embed(
+            title="⏳ Joining KOTH...",
             description=(
-                "\u2705 **" + gamertag + "** has joined! Teleporting to spawn...\n\n"
-                "**Clan:** " + clan + "\n**Spawn:** " + str(assigned_spawn + 1) +
-                "\n**Kit:** " + kit_name + "\n\nGood luck! \U0001f52b"
+                f"**{gamertag}** is registered. Starting the respawn sequence now; "
+                "I’ll wait for the server to confirm your respawn before teleporting you and giving your kit.\n\n"
+                f"**Clan:** {clan}\n**Spawn:** {assigned_spawn + 1}\n**Kit:** {kit_name}"
             ),
-            color=0x00FF00,
+            color=0xFFFF00,
         )
-        await interaction.edit_original_response(embed=success_embed)
+        await interaction.edit_original_response(embed=waiting_embed)
 
-        # Public (non-ephemeral) Discord announcement so everyone watching sees who joined
-        try:
-            await interaction.followup.send(
-                embed=discord.Embed(
-                    description=f"☢️ **{gamertag}** ({clan}) joined **Koth**! Spawn: **{assigned_spawn + 1}**",
-                    color=0x00FF00
-                ),
-                ephemeral=False
-            )
-        except Exception as _fa:
-            logger.error(f"[Koth Join] Public announcement failed: {_fa}")
-            try:
-                await interaction.channel.send(
-                    embed=discord.Embed(
-                        description=f"☢️ **{gamertag}** ({clan}) joined **Koth**! Spawn: **{assigned_spawn + 1}**",
-                        color=0x00FF00
-                    )
-                )
-            except Exception as _fa2:
-                logger.error(f"[Koth Join] Fallback channel announce also failed: {_fa2}")
-
-        # Background: kill → wait for respawn → teleport → kit → announce → embed
+        # Background: kill → confirmed respawn → teleport → kit → announce → embed.
         asyncio.create_task(
             _background_join_teleport(
-                guild, server_data, gamertag, clan, event_name,
+                interaction, guild, server_data, gamertag, clan, event_name,
                 assigned_spawn, spawn_coords, kit_name, user_id,
                 is_new_clan
             )
