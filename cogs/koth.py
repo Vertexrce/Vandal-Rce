@@ -25,7 +25,7 @@ from discord.ext import commands
 # ---------------------------------------------------------------------------
 import aiosqlite
 from helpers.database import get_guild_data, set_guild_data
-from helpers.rcon import register_console_listener
+from helpers.rcon import register_console_listener, is_nitrado_rce_mode
 from helpers.whos_online import is_player_online, get_online_players, get_sleeping_players
 from db import DB_PATH as _GS_DB_PATH
 # Note: game_servers is imported lazily inside functions to avoid circular imports.
@@ -446,14 +446,15 @@ class KothRconHelper:
         password = server_data.get('rcon_password', '')
         if not host or not port:
             return {'success': False, 'error': 'Missing RCON credentials in server_data'}
-        for attempt in range(1, retries + 1):
+        attempts = 1 if is_nitrado_rce_mode() else retries
+        for attempt in range(1, attempts + 1):
             try:
                 from cogs.game_servers import send_rcon_command as _gs_rcon
                 result = await _gs_rcon(host, int(port), password, command, timeout=10.0)
                 return {'success': True, 'result': result}
             except Exception as e:
                 last_error = str(e)
-            if attempt < retries:
+            if attempt < attempts:
                 await asyncio.sleep(attempt)
         return {'success': False, 'error': last_error}
 
@@ -924,21 +925,49 @@ def is_user_server_blacklisted(user_roles, server_data: dict) -> bool:
     return any(entry.get('roleId') in role_ids for entry in blacklist)
 
 
+def _clan_key(value) -> str:
+    return str(value or "").strip().casefold()
+
+
 def group_participants_by_clan(participants: list) -> dict:
     groups = {}
+    display_names = {}
     for p in participants:
-        if not p.get('clan') or not p.get('gamertag'):
+        clan_name = str(p.get('clan') or '').strip()
+        if not clan_name or not p.get('gamertag'):
             continue
-        groups.setdefault(p['clan'], []).append(p)
-    return groups
+        key = _clan_key(clan_name)
+        display_names.setdefault(key, clan_name)
+        groups.setdefault(key, []).append(p)
+    return {display_names[key]: members for key, members in groups.items()}
 
 
 def get_participating_clans(koth_event: dict) -> list:
-    clans = set()
+    clans = {}
     for p in koth_event.get('participants', []):
-        if p.get('clan') and p.get('gamertag'):
-            clans.add(p['clan'])
-    return list(clans)
+        clan_name = str(p.get('clan') or '').strip()
+        if clan_name and p.get('gamertag'):
+            clans.setdefault(_clan_key(clan_name), clan_name)
+    return list(clans.values())
+
+
+def _count_clan_members(event_data: dict, clan_name: str) -> int:
+    """Count unique confirmed players plus pending join reservations for a clan."""
+    target = _clan_key(clan_name)
+    seen = set()
+    for participant in event_data.get('participants', []):
+        if _clan_key(participant.get('clan')) != target or not participant.get('gamertag'):
+            continue
+        identity = str(participant.get('discordId') or participant.get('gamertag')).strip().casefold()
+        if identity:
+            seen.add(identity)
+    for reservation_user_id, reservation in (event_data.get('spawnReservations') or {}).items():
+        if _clan_key(reservation.get('clan')) != target or not reservation.get('gamertag'):
+            continue
+        identity = str(reservation.get('discordId') or reservation_user_id or reservation.get('gamertag')).strip().casefold()
+        if identity:
+            seen.add(identity)
+    return len(seen)
 
 
 def get_total_teleported_participants(koth_event: dict) -> int:
@@ -967,15 +996,20 @@ def get_alive_clans(koth_event: dict) -> dict:
     clans = {}
     processed = set()
     clan_groups = {}
+    display_names = {}
     for p in koth_event.get('participants', []):
-        if not p.get('clan') or not p.get('gamertag'):
+        clan_name = str(p.get('clan') or '').strip()
+        if not clan_name or not p.get('gamertag'):
             continue
-        n = p['gamertag'].lower().strip()
+        n = str(p['gamertag']).lower().strip()
         if n in processed:
             continue
         processed.add(n)
-        clan_groups.setdefault(p['clan'], []).append(p)
-    for clan_name, members in clan_groups.items():
+        key = _clan_key(clan_name)
+        display_names.setdefault(key, clan_name)
+        clan_groups.setdefault(key, []).append(p)
+    for clan_key, members in clan_groups.items():
+        clan_name = display_names[clan_key]
         alive = [p for p in members if not p.get('isDead')]
         if alive:
             clans[clan_name] = {
@@ -3069,21 +3103,13 @@ async def _background_join_teleport(
     user_id: str,
     is_new_clan: bool,
 ) -> None:
-    """Kill the player so they respawn cleanly, wait for the respawn event
-    (up to 4 s), teleport to their spawn point, give kit, then commit the
-    participant record to the database.  All RCON work happens here so
-    /koth join can respond to Discord instantly."""
+    """Perform slow game-server actions after the participant is already saved.
+    /koth join can therefore acknowledge and register the player immediately."""
     guild_id = str(guild.id)
     server_id = server_data.get('serverId')
     try:
-        # Kill so they respawn at the gate spawn point
-        kill_result = await KothRconHelper.kill_player(server_data, gamertag)
-        if not kill_result['success']:
-            logger.error(f"[Koth BG TP] Kill failed for {gamertag}: {kill_result.get('error')}")
-
-        # Wait for the "has entered the game" / respawn signal, up to 4 s.
-        # Fall back to a fixed sleep if the signal never fires.
-        _loop = asyncio.get_event_loop()
+        # Register before issuing kill so a fast respawn message cannot be missed.
+        _loop = asyncio.get_running_loop()
         _resp_future = _loop.create_future()
 
         async def _resp_timeout():
@@ -3100,6 +3126,9 @@ async def _background_join_teleport(
             'userId': user_id,
             'createdAt': time.time() * 1000,
         })
+        kill_result = await KothRconHelper.kill_player(server_data, gamertag)
+        if not kill_result['success']:
+            logger.error(f"[Koth BG TP] Kill failed for {gamertag}: {kill_result.get('error')}")
         try:
             await _resp_future
         except Exception:
@@ -3125,30 +3154,6 @@ async def _background_join_teleport(
                 )
             except Exception:
                 pass
-
-        # Commit participant to DB
-        participant_data = {
-            'discordId': user_id, 'gamertag': gamertag, 'clan': clan,
-            'assignedSpawn': assigned_spawn, 'spawnCoordinates': spawn_coords,
-            'isDead': False, 'deathTime': None, 'deathReason': None,
-            'kills': 0, 'joinedAt': time.time() * 1000,
-        }
-        try:
-            fresh_data = await get_guild_data(guild_id, True, False)
-            svr_idx = next((i for i, s in enumerate(fresh_data.get('servers', [])) if s.get('serverId') == server_id), -1)
-            if svr_idx != -1:
-                ev = fresh_data['servers'][svr_idx].get('kothEvents', {}).get(event_name, {})
-                ev.setdefault('participants', []).append(participant_data)
-                ev.get('spawnReservations', {}).pop(user_id, None)
-                ev.get('reconnectEligible', {}).pop(user_id, None)
-                ev.setdefault('bestOfThree', {}).setdefault('scores', {}).setdefault(clan, 0)
-                _cej = ev.setdefault('clansEverJoined', [])
-                if clan not in _cej:
-                    _cej.append(clan)
-                fresh_data['servers'][svr_idx]['kothEvents'][event_name] = ev
-                await set_guild_data(guild_id, fresh_data, False)
-        except Exception as _dbe:
-            logger.error(f"[Koth BG TP] DB save failed for {gamertag}: {_dbe}")
 
         # Zorp: first clan member to join turns their zone purple
         if is_new_clan:
@@ -3291,13 +3296,6 @@ async def _join_execute_command(interaction: discord.Interaction, guild_data: di
             ))
             return
 
-        team_limit = koth_event.get('teamLimit')
-        if team_limit:
-            clan_count = sum(1 for p in koth_event.get('participants', []) if p.get('clan') == clan and p.get('gamertag'))
-            if clan_count >= team_limit:
-                await interaction.edit_original_response(embed=discord.Embed(description=f"Your clan **{clan}** already has {clan_count}/{team_limit} players. Team limit reached!", color=0xFF0000))
-                return
-
         already_in = any(
             p.get('discordId') == user_id or (p.get('gamertag', '').lower() == gamertag.lower())
             for p in koth_event.get('participants', [])
@@ -3358,13 +3356,25 @@ async def _join_execute_command(interaction: discord.Interaction, guild_data: di
                 await interaction.edit_original_response(embed=discord.Embed(description="You already have a spawn reservation!", color=0xFF0000))
                 return
 
+            team_limit = _le.get('teamLimit')
+            if team_limit:
+                clan_count = _count_clan_members(_le, clan)
+                if clan_count >= int(team_limit):
+                    await interaction.edit_original_response(embed=discord.Embed(
+                        description=f"Your clan **{clan}** already has {clan_count}/{team_limit} players. Team limit reached!",
+                        color=0xFF0000,
+                    ))
+                    return
+
             existing_clans = {}
             for p in _le.get('participants', []):
                 if p.get('clan') and p.get('assignedSpawn') is not None:
-                    existing_clans[p['clan']] = p['assignedSpawn']
+                    existing_clans[_clan_key(p['clan'])] = p['assignedSpawn']
 
-            if clan in existing_clans:
-                assigned_spawn = existing_clans[clan]
+            clan_key = _clan_key(clan)
+            is_new_clan = clan_key not in existing_clans
+            if clan_key in existing_clans:
+                assigned_spawn = existing_clans[clan_key]
             else:
                 # Count confirmed participants AND pending reservations as "used"
                 used_spawns = set(existing_clans.values())
@@ -3372,9 +3382,8 @@ async def _join_execute_command(interaction: discord.Interaction, guild_data: di
                     _rspawn = _res.get('assignedSpawn')
                     if _rspawn is not None:
                         used_spawns.add(_rspawn)
-                # Also include in-memory claims (guards against stale DB cache)
-                _kt_claim_key = f"{server_id}:{event_name}"
-                used_spawns.update(state_manager.clan_slot_counts.get(_kt_claim_key + ":__spawns__", set()) if hasattr(state_manager, 'claimed_spawns') else set())
+                # Existing reservations also protect a spawn from a concurrent
+                # join that was created by an earlier bot process/version.
                 # Safe fallback: first free spawn not used by any confirmed clan
                 assigned_spawn = next(
                     (i for i in range(len(spawn_points)) if i not in used_spawns),
@@ -3391,8 +3400,21 @@ async def _join_execute_command(interaction: discord.Interaction, guild_data: di
 
             spawn_coords = spawn_point['coordinates']
 
-            # Save the reservation atomically while the lock is held
-            _le.setdefault('spawnReservations', {})[user_id] = {'assignedSpawn': assigned_spawn, 'reservedAt': time.time() * 1000}
+            # Commit the participant before any RCON work. The countdown monitor
+            # and team checks must see this join even if the game server is slow.
+            participant_data = {
+                'discordId': user_id, 'gamertag': gamertag, 'clan': clan,
+                'assignedSpawn': assigned_spawn, 'spawnCoordinates': spawn_coords,
+                'isDead': False, 'deathTime': None, 'deathReason': None,
+                'kills': 0, 'joinedAt': time.time() * 1000,
+            }
+            _le.setdefault('participants', []).append(participant_data)
+            _le.setdefault('spawnReservations', {}).pop(user_id, None)
+            _le.setdefault('reconnectEligible', {}).pop(user_id, None)
+            _le.setdefault('bestOfThree', {}).setdefault('scores', {}).setdefault(clan, 0)
+            _clans_ever = _le.setdefault('clansEverJoined', [])
+            if not any(_clan_key(existing) == clan_key for existing in _clans_ever):
+                _clans_ever.append(clan)
             _ld['servers'][server_index]['kothEvents'][event_name] = _le
             await set_guild_data(guild_id, _ld, False)
 
@@ -3430,12 +3452,12 @@ async def _join_execute_command(interaction: discord.Interaction, guild_data: di
             except Exception as _fa2:
                 logger.error(f"[Koth Join] Fallback channel announce also failed: {_fa2}")
 
-        # Background: kill → wait for respawn → teleport → kit → DB save → announce → embed
+        # Background: kill → wait for respawn → teleport → kit → announce → embed
         asyncio.create_task(
             _background_join_teleport(
                 guild, server_data, gamertag, clan, event_name,
                 assigned_spawn, spawn_coords, kit_name, user_id,
-                bool(clan not in existing_clans)
+                is_new_clan
             )
         )
 
@@ -4102,7 +4124,9 @@ async def _validate_server_and_rcon(interaction: discord.Interaction, server_nam
         'rcon_password': str(gs_row['rcon_password']),
     }
 
-    # Verify RCON is reachable
+    # Setup/start commands still verify the endpoint. Join commands skip this
+    # synchronous probe because registration is committed first and game actions
+    # run asynchronously; a slow or rejecting probe must not block joining.
     if verify_rcon:
         verify = await KothRconHelper.verify_connection(server_data)
         if not verify['connected']:

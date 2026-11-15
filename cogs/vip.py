@@ -116,63 +116,9 @@ async def _rcon_send(
     command: str,
     timeout: float = 15.0,
 ) -> str:
-    """Send one RCON command to the selected game server."""
-    try:
-        import websockets
-    except ImportError as exc:
-        raise RuntimeError("The `websockets` package is not installed.") from exc
-
-    escaped_password = password.replace("/", "%2F")
-    candidates = (
-        f"ws://{host}:{port}/{escaped_password}",
-        f"ws://{host}:{port}",
-        f"ws://{host}:{port}/?password={escaped_password}",
-        f"ws://{host}:{port}/ws/{escaped_password}",
-        f"ws://{host}:{port}/ws",
-    )
-    last_error = "Could not connect to the game server."
-
-    for url in candidates:
-        try:
-            async with websockets.connect(
-                url,
-                open_timeout=8,
-                close_timeout=4,
-                ping_interval=None,
-            ) as ws:
-                await ws.send(
-                    json.dumps(
-                        {
-                            "Identifier": 1,
-                            "Message": command,
-                            "Name": "VipCog",
-                        }
-                    )
-                )
-
-                loop = asyncio.get_running_loop()
-                deadline = loop.time() + timeout
-                while loop.time() < deadline:
-                    remaining = deadline - loop.time()
-                    try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
-                    except asyncio.TimeoutError:
-                        return "Command sent (no response received)."
-
-                    try:
-                        payload = json.loads(raw)
-                    except (TypeError, json.JSONDecodeError):
-                        continue
-
-                    # Ignore server-pushed log frames and wait for our response.
-                    if payload.get("Identifier") == 1:
-                        return str(payload.get("Message", "") or "Command sent.")
-
-                return "Command sent (no response received)."
-        except Exception as exc:
-            last_error = str(exc)
-
-    raise RuntimeError(last_error)
+    """Use the shared provider-aware RCON sender."""
+    from cogs.game_servers import send_rcon_command
+    return await send_rcon_command(host, port, password, command, timeout=timeout)
 
 
 def _quote_player_name(player_name: str) -> str:

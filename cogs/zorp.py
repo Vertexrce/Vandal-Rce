@@ -87,54 +87,9 @@ async def _zone_delete(bot, srv, clan_name: str):
 # ──────────────────────────────────── RCON ────────────────────────────────────
 
 async def _rcon(host: str, port: int, password: str, command: str, timeout: float = 8.0) -> str:
-    """
-    Send one command via Rust WebSocket RCON and return the response string.
-
-    Tries multiple URL formats to handle Nitrado and other hosts that differ
-    in how the password is passed. Skips server-pushed log frames (Identifier -1).
-    """
-    try:
-        import websockets
-    except ImportError:
-        return "RCON_ERROR: websockets package not installed"
-
-    pw_esc = password.replace("/", "%2F")
-    candidates = [
-        f"ws://{host}:{port}/{pw_esc}",
-        f"ws://{host}:{port}",
-        f"ws://{host}:{port}/?password={pw_esc}",
-        f"ws://{host}:{port}/ws/{pw_esc}",
-        f"ws://{host}:{port}/ws",
-    ]
-
-    last_err = "RCON_ERROR: Could not connect to server"
-    for url in candidates:
-        try:
-            async with websockets.connect(url, open_timeout=8, close_timeout=3, ping_interval=None) as ws:
-                await ws.send(json.dumps({
-                    "Identifier": 1,
-                    "Message":    command,
-                    "Name":       "ZorpBot",
-                }))
-                loop     = asyncio.get_running_loop()
-                deadline = loop.time() + timeout
-                while loop.time() < deadline:
-                    remaining = deadline - loop.time()
-                    if remaining <= 0:
-                        break
-                    try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=min(remaining, 2.0))
-                    except asyncio.TimeoutError:
-                        break
-                    parsed = json.loads(raw)
-                    if parsed.get("Identifier") == 1:
-                        return parsed.get("Message", "")
-            return ""
-        except Exception as exc:
-            last_err = f"RCON_ERROR: {exc}"
-            continue
-
-    return last_err
+    """Use the shared provider-aware sender; never open a competing socket."""
+    from cogs.game_servers import send_rcon_command
+    return await send_rcon_command(host, int(port), password, command, timeout=timeout)
 
 
 def _parse_xyz(text: str) -> Optional[tuple[float, float, float]]:

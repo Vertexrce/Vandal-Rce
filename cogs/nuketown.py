@@ -25,7 +25,7 @@ from discord.ext import commands
 # ---------------------------------------------------------------------------
 import aiosqlite
 from helpers.database import get_guild_data, set_guild_data
-from helpers.rcon import register_console_listener
+from helpers.rcon import register_console_listener, is_nitrado_rce_mode
 from helpers.whos_online import is_player_online, get_online_players, get_sleeping_players
 from db import DB_PATH as _GS_DB_PATH
 # Note: game_servers is imported lazily inside functions to avoid circular imports.
@@ -259,36 +259,39 @@ class NuketownStateManager:
             return True
         return False
 
-    def handle_player_respawn(self, server_id: str, gamertag: str, message: str) -> bool:
+    def handle_player_respawn(self, server_id: str, message: str) -> bool:
+        """Resolve a pending join only when that player's respawn is in the console stream."""
         server_listeners = self.respawn_listeners.get(server_id, {})
         if not server_listeners:
             return False
-        normalized = (gamertag.lower().strip()
-                      .replace('* log: ', '').strip('" \''))
-        listener = server_listeners.get(normalized)
-        matched_key = normalized
-        if not listener:
-            for lkey, lobj in server_listeners.items():
-                if self.gamertags_are_similar(normalized, lkey):
-                    listener = lobj; matched_key = lkey; break
-        if not listener:
-            base = self.extract_base_gamertag(normalized)
-            for lkey, lobj in server_listeners.items():
-                if base == self.extract_base_gamertag(lkey):
-                    listener = lobj; matched_key = lkey; break
-        if not listener:
-            return False
-        is_respawn = any(kw in message for kw in ('has entered the game', 'joined', 'connected'))
+
+        raw_message = str(message or '').strip()
+        lower_message = raw_message.lower()
+        is_respawn = any(
+            phrase in lower_message
+            for phrase in ('has entered the game', 'joined the game', 'connected')
+        )
         if not is_respawn:
             return False
-        try:
-            fut = listener.get('future')
-            if fut and not fut.done():
-                fut.set_result(True)
-        except Exception as e:
-            logger.error(f"[State Manager] Error resolving respawn listener for {gamertag}: {e}")
-        self.remove_respawn_listener(server_id, matched_key)
-        return True
+
+        normalized_message = self.extract_base_gamertag(raw_message)
+        for matched_key, listener in list(server_listeners.items()):
+            expected = self.extract_base_gamertag(matched_key)
+            if not expected:
+                continue
+            name_pattern = r'(?<!\w)' + re.escape(expected) + r'(?!\w)'
+            if not re.search(name_pattern, normalized_message):
+                continue
+            try:
+                fut = listener.get('future')
+                if fut and not fut.done():
+                    fut.set_result(True)
+            except Exception as e:
+                logger.error(f"[State Manager] Error resolving respawn listener for {matched_key}: {e}")
+            self.remove_respawn_listener(server_id, matched_key)
+            logger.log(f"[Nuketown Join] Respawn confirmed for {matched_key}")
+            return True
+        return False
 
     def clear_respawn_listeners(self, server_id: str) -> None:
         server_listeners = self.respawn_listeners.get(server_id, {})
@@ -464,14 +467,21 @@ class NuketownRconHelper:
         password = server_data.get('rcon_password', '')
         if not host or not port:
             return {'success': False, 'error': 'Missing RCON credentials in server_data'}
-        for attempt in range(1, retries + 1):
+        attempts = 1 if is_nitrado_rce_mode() else retries
+        for attempt in range(1, attempts + 1):
             try:
                 from cogs.game_servers import send_rcon_command as _gs_rcon
                 result = await _gs_rcon(host, int(port), password, command, timeout=10.0)
                 return {'success': True, 'result': result}
             except Exception as e:
                 last_error = str(e)
-            if attempt < retries:
+                error_text = str(e).lower()
+                if 'after send' in error_text or 'command was sent' in error_text:
+                    return {
+                        'success': False, 'sent': True, 'uncertain': True,
+                        'error': last_error,
+                    }
+            if attempt < attempts:
                 await asyncio.sleep(attempt)
         return {'success': False, 'error': last_error}
 
@@ -480,23 +490,30 @@ class NuketownRconHelper:
         if not gamertag or not isinstance(gamertag, str):
             return {'success': False, 'error': 'Invalid gamertag'}
         clean = gamertag.strip()
+        # Do not use teleporting the player below the map as a kill fallback.
         kill_commands = [
             f'global.killplayer "{clean}"',
             f'kill "{clean}"',
             f'hurt "{clean}" 200',
-            f'teleportpos 0,-1000,0 "{clean}"'
         ]
         last_error = None
         for i, cmd in enumerate(kill_commands):
-            try:
-                result = await NuketownRconHelper.send_command(server_data, cmd, 2)
-                if result['success']:
-                    await asyncio.sleep(0.5)
-                    return {'success': True, 'method': i + 1, 'command': cmd}
-                else:
-                    last_error = result.get('error')
-            except Exception as e:
-                last_error = str(e)
+            started = time.monotonic()
+            result = await NuketownRconHelper.send_command(server_data, cmd, 2)
+            elapsed = time.monotonic() - started
+            if result.get('success'):
+                logger.log(
+                    f"[Nuketown Join] Kill command accepted for {clean}: "
+                    f"method={i + 1}, elapsed={elapsed:.1f}s, command={cmd}"
+                )
+                return {'success': True, 'method': i + 1, 'command': cmd, 'elapsed': elapsed}
+            last_error = result.get('error')
+            if result.get('uncertain') or result.get('sent'):
+                return {
+                    'success': True, 'confirmed': False, 'sent': True,
+                    'uncertain': True, 'command': cmd, 'error': last_error,
+                    'elapsed': elapsed,
+                }
             if i < len(kill_commands) - 1:
                 await asyncio.sleep(0.25)
         return {'success': False, 'error': last_error or 'All kill methods failed'}
@@ -950,28 +967,56 @@ def is_user_server_blacklisted(user_roles, server_data: dict) -> bool:
     return any(entry.get('roleId') in role_ids for entry in blacklist)
 
 
+def _clan_key(value) -> str:
+    return str(value or "").strip().casefold()
+
+
 def group_participants_by_clan(participants: list) -> dict:
     groups = {}
+    display_names = {}
     for p in participants:
-        if not p.get('clan') or not p.get('gamertag'):
+        clan_name = str(p.get('clan') or '').strip()
+        if not clan_name or not p.get('gamertag'):
             continue
-        groups.setdefault(p['clan'], []).append(p)
-    return groups
+        key = _clan_key(clan_name)
+        display_names.setdefault(key, clan_name)
+        groups.setdefault(key, []).append(p)
+    return {display_names[key]: members for key, members in groups.items()}
 
 
 def get_participating_clans(nuketown_event: dict) -> list:
-    clans = set()
+    clans = {}
     for p in nuketown_event.get('participants', []):
-        if p.get('clan') and p.get('gamertag'):
-            clans.add(p['clan'])
-    return list(clans)
+        clan_name = str(p.get('clan') or '').strip()
+        if clan_name and p.get('gamertag'):
+            clans.setdefault(_clan_key(clan_name), clan_name)
+    return list(clans.values())
+
+
+def _count_clan_members(event_data: dict, clan_name: str) -> int:
+    """Count unique confirmed players plus pending join reservations for a clan."""
+    target = _clan_key(clan_name)
+    seen = set()
+    for participant in event_data.get('participants', []):
+        if _clan_key(participant.get('clan')) != target or not participant.get('gamertag'):
+            continue
+        identity = str(participant.get('discordId') or participant.get('gamertag')).strip().casefold()
+        if identity:
+            seen.add(identity)
+    for reservation_user_id, reservation in (event_data.get('spawnReservations') or {}).items():
+        if _clan_key(reservation.get('clan')) != target or not reservation.get('gamertag'):
+            continue
+        identity = str(reservation.get('discordId') or reservation_user_id or reservation.get('gamertag')).strip().casefold()
+        if identity:
+            seen.add(identity)
+    return len(seen)
 
 
 def get_total_teleported_participants(nuketown_event: dict) -> int:
     seen = set()
     count = 0
     for p in nuketown_event.get('participants', []):
-        if p.get('gamertag'):
+        if p.get('gamertag') and p.get('teleported', True):
             n = p['gamertag'].lower().strip()
             if n not in seen:
                 seen.add(n); count += 1
@@ -982,7 +1027,7 @@ def get_alive_teleported_participants(nuketown_event: dict) -> int:
     seen = set()
     count = 0
     for p in nuketown_event.get('participants', []):
-        if p.get('gamertag') and not p.get('isDead'):
+        if p.get('gamertag') and p.get('teleported', True) and not p.get('isDead'):
             n = p['gamertag'].lower().strip()
             if n not in seen:
                 seen.add(n); count += 1
@@ -993,15 +1038,20 @@ def get_alive_clans(nuketown_event: dict) -> dict:
     clans = {}
     processed = set()
     clan_groups = {}
+    display_names = {}
     for p in nuketown_event.get('participants', []):
-        if not p.get('clan') or not p.get('gamertag'):
+        clan_name = str(p.get('clan') or '').strip()
+        if not clan_name or not p.get('gamertag'):
             continue
-        n = p['gamertag'].lower().strip()
+        n = str(p['gamertag']).lower().strip()
         if n in processed:
             continue
         processed.add(n)
-        clan_groups.setdefault(p['clan'], []).append(p)
-    for clan_name, members in clan_groups.items():
+        key = _clan_key(clan_name)
+        display_names.setdefault(key, clan_name)
+        clan_groups.setdefault(key, []).append(p)
+    for clan_key, members in clan_groups.items():
+        clan_name = display_names[clan_key]
         alive = [p for p in members if not p.get('isDead')]
         if alive:
             clans[clan_name] = {
@@ -1490,8 +1540,7 @@ async def _handle_death_event(guild_id: str, server_id: str, message: str) -> bo
 async def _handle_console_message(guild_id: str, server_id: str, message: str) -> None:
     try:
         # 1. Player online notification (resolves offline-join futures)
-        first_token = (message.split() or [''])[0]
-        state_manager.handle_player_respawn(server_id, first_token, message)
+        state_manager.handle_player_respawn(server_id, message)
 
         # 2. Kill / death detection → marks isDead, credits kills, posts killfeed
         await _handle_death_event(guild_id, server_id, message)
@@ -3293,7 +3342,139 @@ async def _start_nuketown_interval(
 # ---------------------------------------------------------------------------
 
 JOIN_TIMEOUT_MS = 60000
-JOIN_GRACE_PERIOD_MS = 3000
+# RCE servers can take tens of seconds to process a kill and respawn.
+JOIN_RESPAWN_TIMEOUT_SECONDS = 90
+
+
+async def _background_nuketown_join(
+    guild: discord.Guild,
+    server_data: dict,
+    gamertag: str,
+    clan: str,
+    event_name: str,
+    assigned_spawn: int,
+    spawn_coords: dict,
+    kit_name: str,
+    user_id: str,
+    is_new_clan: bool,
+) -> None:
+    """Run kill/respawn/teleport/kit work after the Discord join is committed."""
+    guild_id = str(guild.id)
+    server_id = server_data.get('serverId')
+    resp_future = asyncio.get_running_loop().create_future()
+    async def _resp_timeout_handler():
+        await asyncio.sleep(JOIN_RESPAWN_TIMEOUT_SECONDS)
+        if not resp_future.done():
+            resp_future.set_result(False)
+    resp_task = asyncio.create_task(_resp_timeout_handler())
+    state_manager.add_respawn_listener(server_id, {
+        'gamertag': gamertag.lower().strip(),
+        'originalGamertag': gamertag,
+        'future': resp_future,
+        'timeout_task': resp_task,
+        'userId': user_id,
+        'createdAt': time.time() * 1000,
+    })
+    teleport_result = {'success': False, 'error': 'Player did not complete the respawn sequence'}
+    kit_result = None
+    try:
+        kill_result = await NuketownRconHelper.kill_player(server_data, gamertag)
+        if not kill_result.get('success'):
+            logger.error(f"[Nuketown Join BG] Failed to kill {gamertag}: {kill_result.get('error')}")
+        else:
+            # Do not teleport while the player is still alive or during the
+            # server's delayed respawn. The console listener resolves this
+            # future on the matching "has entered the game" message.
+            try:
+                respawned = await asyncio.wait_for(
+                    asyncio.shield(resp_future),
+                    timeout=JOIN_RESPAWN_TIMEOUT_SECONDS + 1,
+                )
+            except asyncio.TimeoutError:
+                respawned = False
+            if not respawned:
+                teleport_result = {
+                    'success': False,
+                    'error': f'Respawn was not confirmed within {JOIN_RESPAWN_TIMEOUT_SECONDS}s',
+                }
+                logger.error(
+                    f"[Nuketown Join BG] Respawn was not confirmed for {gamertag} "
+                    f"within {JOIN_RESPAWN_TIMEOUT_SECONDS}s; skipping teleport and kit."
+                )
+            else:
+                logger.log(f"[Nuketown Join BG] Respawn confirmed; teleporting {gamertag} to spawn {assigned_spawn + 1}")
+                teleport_result = await NuketownRconHelper.teleport_player(server_data, gamertag, spawn_coords)
+                if not teleport_result.get('success'):
+                    logger.error(f"[Nuketown Join BG] Teleport failed for {gamertag}: {teleport_result.get('error')}")
+                else:
+                    await asyncio.sleep(0.5)
+                    kit_result = await NuketownRconHelper.give_kit(server_data, gamertag, kit_name)
+                    if not kit_result.get('success'):
+                        logger.error(f"[Nuketown Join BG] Kit failed for {gamertag}: {kit_result.get('error')}")
+
+        if is_new_clan:
+            try:
+                zone = await _zorp_get_clan_zone(int(guild_id), server_id, clan)
+                if zone:
+                    await _zorp_set_purple(server_data, clan)
+                    data = await get_guild_data(guild_id, True, False)
+                    server_index = next((i for i, item in enumerate(data.get('servers', [])) if item.get('serverId') == server_id), -1)
+                    if server_index != -1:
+                        event_data = data['servers'][server_index].get('nuketownEvents', {}).get(event_name, {})
+                        purpled = event_data.setdefault('zorpPurpledClans', [])
+                        if not any(_clan_key(name) == _clan_key(clan) for name in purpled):
+                            purpled.append(clan)
+                        data['servers'][server_index]['nuketownEvents'][event_name] = event_data
+                        await set_guild_data(guild_id, data, False)
+            except Exception as exc:
+                logger.error(f"[Nuketown Zorp] Error on background join for {clan}: {exc}")
+
+        if teleport_result.get('success'):
+            try:
+                server_data['guildId'] = guild_id
+                display = _event_display(_event_number_from_key(event_name))
+                await NuketownRconHelper.announce(
+                    server_data,
+                    f'<color=yellow><b><size=40>[{display}]</size></b></color> <size=35>{gamertag} ({clan}) has joined {display}!</size>',
+                )
+            except Exception as exc:
+                logger.error(f"[Nuketown Join BG] In-game announcement failed: {exc}")
+
+        try:
+            fresh_data = await get_guild_data(guild_id, True, False)
+            final_server = next((item for item in fresh_data.get('servers', []) if item.get('serverId') == server_id), None)
+            if final_server:
+                for key in ('rcon_host', 'rcon_port', 'rcon_password'):
+                    if key in server_data:
+                        final_server[key] = server_data[key]
+                final_server['guildId'] = guild_id
+                final_event = final_server.get('nuketownEvents', {}).get(event_name)
+                if final_event:
+                    for participant in final_event.get('participants', []):
+                        if (
+                            str(participant.get('discordId', '')) == str(user_id)
+                            or participant.get('gamertag', '').casefold() == gamertag.casefold()
+                        ):
+                            participant['teleported'] = bool(teleport_result.get('success'))
+                            participant['teleportStatus'] = (
+                                'complete' if teleport_result.get('success') else 'failed'
+                            )
+                            participant['teleportError'] = (
+                                None if teleport_result.get('success') else teleport_result.get('error')
+                            )
+                            participant['teleportedAt'] = time.time() * 1000 if teleport_result.get('success') else None
+                            break
+                    final_server['nuketownEvents'][event_name] = final_event
+                    await set_guild_data(guild_id, fresh_data, False)
+                    await update_nuketown_embed(guild, final_server, final_event)
+        except Exception as exc:
+            logger.error(f"[Nuketown Join BG] Embed update failed: {exc}")
+    except Exception as exc:
+        logger.error(f"[Nuketown Join BG] Unhandled error for {gamertag}: {exc}")
+        logger.error(traceback.format_exc())
+    finally:
+        resp_task.cancel()
+        state_manager.remove_respawn_listener(server_id, gamertag)
 
 
 async def _join_execute_command(interaction: discord.Interaction, guild_data: dict, server_data: dict) -> None:
@@ -3381,13 +3562,6 @@ async def _join_execute_command(interaction: discord.Interaction, guild_data: di
             ))
             return
 
-        team_limit = nuketown_event.get('teamLimit')
-        if team_limit:
-            clan_count = sum(1 for p in nuketown_event.get('participants', []) if p.get('clan') == clan and p.get('gamertag'))
-            if clan_count >= team_limit:
-                await interaction.edit_original_response(embed=discord.Embed(description=f"Your clan **{clan}** already has {clan_count}/{team_limit} players. Team limit reached!", color=0xFF0000))
-                return
-
         already_in = any(
             p.get('discordId') == user_id or (p.get('gamertag', '').lower() == gamertag.lower())
             for p in nuketown_event.get('participants', [])
@@ -3429,16 +3603,28 @@ async def _join_execute_command(interaction: discord.Interaction, guild_data: di
                     if p.get('discordId') != user_id and p.get('gamertag', '').lower() != gamertag.lower()
                 ]
 
-            # Clear any stale reservation (covers re-join and failed prior attempts)
+            # Clear this user's old reservation before checking the team cap.
             _le.setdefault('spawnReservations', {}).pop(user_id, None)
+
+            team_limit = _le.get('teamLimit')
+            if team_limit:
+                clan_count = _count_clan_members(_le, clan)
+                if clan_count >= int(team_limit):
+                    await interaction.edit_original_response(embed=discord.Embed(
+                        description=f"Your clan **{clan}** already has {clan_count}/{team_limit} players. Team limit reached!",
+                        color=0xFF0000,
+                    ))
+                    return
 
             existing_clans = {}
             for p in _le.get('participants', []):
                 if p.get('clan') and p.get('assignedSpawn') is not None:
-                    existing_clans[p['clan']] = p['assignedSpawn']
+                    existing_clans[_clan_key(p['clan'])] = p['assignedSpawn']
 
-            if clan in existing_clans:
-                assigned_spawn = existing_clans[clan]
+            clan_key = _clan_key(clan)
+            is_new_clan = clan_key not in existing_clans
+            if clan_key in existing_clans:
+                assigned_spawn = existing_clans[clan_key]
             else:
                 # Count confirmed participants AND pending reservations as "used"
                 used_spawns = set(existing_clans.values())
@@ -3478,123 +3664,42 @@ async def _join_execute_command(interaction: discord.Interaction, guild_data: di
                 state_manager.claimed_spawns[_nt_claim_key] = set()
             state_manager.claimed_spawns[_nt_claim_key].add(assigned_spawn)
 
-            # Save the reservation atomically while the lock is held
-            _le.setdefault('spawnReservations', {})[user_id] = {'assignedSpawn': assigned_spawn, 'reservedAt': time.time() * 1000}
+            # Save the participant now, before any slow RCON operations. This
+            # makes the join visible to the countdown/team checks immediately.
+            participant_data = {
+                'discordId': user_id, 'gamertag': gamertag, 'clan': clan,
+                'assignedSpawn': assigned_spawn, 'spawnCoordinates': spawn_coords,
+                'isDead': False, 'deathTime': None, 'deathReason': None,
+                'teleported': False, 'teleportStatus': 'pending',
+                'kills': 0, 'joinedAt': time.time() * 1000,
+            }
+            _le.setdefault('participants', []).append(participant_data)
+            _le.setdefault('spawnReservations', {}).pop(user_id, None)
+            _le.setdefault('reconnectEligible', {}).pop(user_id, None)
+            _le.setdefault('bestOfThree', {}).setdefault('scores', {}).setdefault(clan, 0)
+            _clans_ever = _le.setdefault('clansEverJoined', [])
+            if not any(_clan_key(existing) == clan_key for existing in _clans_ever):
+                _clans_ever.append(clan)
             _ld['servers'][server_index]['nuketownEvents'][event_name] = _le
             await set_guild_data(guild_id, _ld, False)
 
-        # Respond to Discord immediately — no RCON call blocks this
-        await interaction.edit_original_response(
-            embed=discord.Embed(
-                description=f"✅ **{gamertag}** registered for spawn **{assigned_spawn + 1}**! Teleporting now...",
-                color=0xFFAA00
-            )
-        )
-
-        # Kill the player so they respawn cleanly at their spawn point
-        kill_result = await NuketownRconHelper.kill_player(server_data, gamertag)
-        if not kill_result['success']:
-            logger.error(f"[Nuketown Join] Failed to kill {gamertag}: {kill_result.get('error')}")
-
-        # Wait for the respawn "entered the game" signal (max 4 s) so TP lands correctly
-        _resp_future = asyncio.get_event_loop().create_future()
-        async def _resp_timeout_handler():
-            await asyncio.sleep(4.0)
-            if not _resp_future.done():
-                _resp_future.set_result(False)
-        _resp_task = asyncio.create_task(_resp_timeout_handler())
-        state_manager.add_respawn_listener(server_id, {
-            'gamertag': gamertag.lower().strip(),
-            'originalGamertag': gamertag,
-            'future': _resp_future,
-            'timeout_task': _resp_task,
-            'userId': user_id,
-            'createdAt': time.time() * 1000
-        })
-        try:
-            await _resp_future
-        except Exception:
-            pass
-        _resp_task.cancel()
-        state_manager.remove_respawn_listener(server_id, gamertag)
-
-        teleport_result = await NuketownRconHelper.teleport_player(server_data, gamertag, spawn_coords)
-        if not teleport_result['success']:
-            logger.error(f"[Nuketown Join] Teleport failed for {gamertag}: {teleport_result.get('error')}")
-
         kit_name = nuketown_event.get('kit', 'KOTH')
-        await asyncio.sleep(0.5)
-        await NuketownRconHelper.give_kit(server_data, gamertag, kit_name)
-
-        participant_data = {
-            'discordId': user_id, 'gamertag': gamertag, 'clan': clan,
-            'assignedSpawn': assigned_spawn, 'spawnCoordinates': spawn_coords,
-            'isDead': False, 'deathTime': None, 'deathReason': None,
-            'kills': 0, 'joinedAt': time.time() * 1000
-        }
-
-        fresh_data2 = await get_guild_data(guild_id, True, False)
-        svr_idx2 = next((i for i, s in enumerate(fresh_data2.get('servers', [])) if s.get('serverId') == server_id), -1)
-        if svr_idx2 != -1:
-            ev2 = fresh_data2['servers'][svr_idx2].get('nuketownEvents', {}).get(event_name, {})
-            ev2.setdefault('participants', []).append(participant_data)
-            ev2.get('spawnReservations', {}).pop(user_id, None)
-            ev2.get('reconnectEligible', {}).pop(user_id, None)
-            ev2.setdefault('bestOfThree', {}).setdefault('scores', {}).setdefault(clan, 0)
-            _cej = ev2.setdefault('clansEverJoined', [])
-            if clan not in _cej:
-                _cej.append(clan)
-            fresh_data2['servers'][svr_idx2]['nuketownEvents'][event_name] = ev2
-            await set_guild_data(guild_id, fresh_data2, False)
-
-        # Zorp: first member of this clan to join turns their zone purple (in-event protection)
-        if clan not in existing_clans:
-            try:
-                _zorp_zone = await _zorp_get_clan_zone(int(guild_id), server_id, clan)
-                if _zorp_zone:
-                    await _zorp_set_purple(server_data, clan)
-                    # Track so we can restore on event end
-                    _zd = await get_guild_data(guild_id, True, False)
-                    _zi = next((i for i, s in enumerate(_zd.get('servers', [])) if s.get('serverId') == server_id), -1)
-                    if _zi != -1:
-                        _ze = _zd['servers'][_zi].get('nuketownEvents', {}).get(event_name, {})
-                        _purpled = _ze.setdefault('zorpPurpledClans', [])
-                        if clan not in _purpled:
-                            _purpled.append(clan)
-                        _zd['servers'][_zi]['nuketownEvents'][event_name] = _ze
-                        await set_guild_data(guild_id, _zd, False)
-            except Exception as _ze:
-                logger.error(f"[Nuketown Zorp] Error on join purple: {_ze}")
-
-        try:
-            server_data['guildId'] = guild_id
-            _join_disp = _event_display(_event_number_from_key(event_name))
-            await NuketownRconHelper.announce(server_data, f'<color=yellow><b><size=40>[{_join_disp}]</size></b></color> <size=35>{gamertag} ({clan}) has joined {_join_disp}!</size>')
-        except Exception as e:
-            logger.error(f"[Nuketown Join] RCON announce failed: {e}")
-
-        # Public Discord join announcement intentionally removed —
-        # the in-game RCON announce above is sufficient.
-
-        try:
-            final_data = await get_guild_data(guild_id, True, False)
-            final_server = next((s for s in final_data.get('servers', []) if s.get('serverId') == server_id), None)
-            if final_server:
-                final_event = final_server.get('nuketownEvents', {}).get(event_name)
-                if final_event:
-                    final_server['guildId'] = guild_id
-                    await update_nuketown_embed(guild, final_server, final_event)
-        except Exception as e:
-            logger.error(f"[Nuketown Join] Error updating embed: {e}")
-
-        _join_disp2 = _event_display(_event_number_from_key(event_name))
+        _join_disp = _event_display(_event_number_from_key(event_name))
         await interaction.edit_original_response(
             embed=discord.Embed(
-                title=f"☢️ Joined {_join_disp2}!",
-                description=f"✅ **{gamertag}** has successfully joined!\n\n**Clan:** {clan}\n**Spawn:** {assigned_spawn + 1}\n**Kit:** {kit_name}\n\nGood luck! 🔫",
-                color=0x00FF00
+                title=f"☢️ Joined {_join_disp}!",
+                description=(
+                    f"✅ **{gamertag}** is registered! Server teleport and kit actions are running in the background.\n\n"
+                    f"**Clan:** {clan}\n**Spawn:** {assigned_spawn + 1}\n**Kit:** {kit_name}"
+                ),
+                color=0x00FF00,
             )
         )
+        asyncio.create_task(_background_nuketown_join(
+            guild, server_data, gamertag, clan, event_name, assigned_spawn,
+            spawn_coords, kit_name, user_id, is_new_clan,
+        ))
+
 
     except Exception as e:
         logger.error(f"[Nuketown Join] Error: {e}")
@@ -4272,7 +4377,9 @@ async def _validate_server_and_rcon(interaction: discord.Interaction, server_nam
         'rcon_password': str(gs_row['rcon_password']),
     }
 
-    # Verify RCON is reachable
+    # Setup/start commands still verify the endpoint. Join commands skip this
+    # synchronous probe because registration is committed first and game actions
+    # run asynchronously; a slow or rejecting probe must not block joining.
     if verify_rcon:
         verify = await NuketownRconHelper.verify_connection(server_data)
         if not verify['connected']:

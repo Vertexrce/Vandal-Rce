@@ -33,7 +33,7 @@ class RosterSyncCog(commands.Cog):
         self.bot = bot
         self.token = os.getenv("RCE_SYNC_TOKEN", "").strip()
         self.host = os.getenv("RCE_SYNC_HOST", "0.0.0.0")
-        self.port = int(os.getenv("PORT", os.getenv("RCE_SYNC_PORT", "8080")))
+        self.port = int(os.getenv("RCE_SYNC_PORT", "8082"))
         self.runner: web.AppRunner | None = None
 
     def _authorized(self, request: web.Request) -> bool:
@@ -294,9 +294,20 @@ class RosterSyncCog(commands.Cog):
             ]
         )
         self.runner = web.AppRunner(app)
-        await self.runner.setup()
-        site = web.TCPSite(self.runner, self.host, self.port)
-        await site.start()
+        try:
+            await self.runner.setup()
+            site = web.TCPSite(self.runner, self.host, self.port)
+            await site.start()
+        except OSError as exc:
+            log.exception(
+                "Roster sync bridge could not bind %s:%s: %s. "
+                "Set RCE_SYNC_PORT to a free internal port (default 8082).",
+                self.host, self.port, exc,
+            )
+            if self.runner:
+                await self.runner.cleanup()
+                self.runner = None
+            return
         log.info("Roster sync bridge listening on %s:%s", self.host, self.port)
 
     async def stop(self) -> None:

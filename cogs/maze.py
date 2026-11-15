@@ -22,7 +22,7 @@ from discord.ext import commands
 
 import aiosqlite
 from helpers.database import get_guild_data, set_guild_data
-from helpers.rcon import register_console_listener
+from helpers.rcon import register_console_listener, is_nitrado_rce_mode
 from helpers.whos_online import get_online_players, is_player_online
 from db import DB_PATH as _GS_DB_PATH
 
@@ -360,14 +360,15 @@ class MazeRconHelper:
         password = server_data.get('rcon_password', '')
         if not host or not port:
             return {'success': False, 'error': 'Missing RCON credentials in server_data'}
-        for attempt in range(1, retries + 1):
+        attempts = 1 if is_nitrado_rce_mode() else retries
+        for attempt in range(1, attempts + 1):
             try:
                 from cogs.game_servers import send_rcon_command as _gs_rcon
                 result = await _gs_rcon(host, int(port), password, command, timeout=10.0)
                 return {'success': True, 'result': result}
             except Exception as e:
                 last_error = str(e)
-            if attempt < retries:
+            if attempt < attempts:
                 await asyncio.sleep(attempt)
         return {'success': False, 'error': last_error}
 
@@ -3855,7 +3856,7 @@ async def _test_gates_execute_command(interaction: discord.Interaction, guild_da
 # SHARED COMMAND HELPERS
 # ===========================================================================
 
-async def _validate_server_and_rcon(interaction: discord.Interaction, server_name: str, *, verify_rcon: bool = True) -> Optional[dict]:
+async def _validate_server_and_rcon(interaction: discord.Interaction, server_name: str) -> Optional[dict]:
     """Look up server from game_servers SQLite, verify RCON, load guild_data."""
     try:
         async with aiosqlite.connect(_GS_DB_PATH) as db:
@@ -3885,15 +3886,14 @@ async def _validate_server_and_rcon(interaction: discord.Interaction, server_nam
         'rcon_password': str(gs_row['rcon_password']),
     }
 
-    if verify_rcon:
-        verify = await MazeRconHelper.verify_connection(server_data)
-        if not verify['connected']:
-            embed = discord.Embed(title="RCON Connection Required",
-                                  description=f"Cannot reach the server via RCON: {verify.get('error')}",
-                                  color=0xFF0000)
-            embed.set_footer(text="RCON connection required for Maze events!")
-            await interaction.edit_original_response(embed=embed)
-            return None
+    verify = await MazeRconHelper.verify_connection(server_data)
+    if not verify['connected']:
+        embed = discord.Embed(title="RCON Connection Required",
+                              description=f"Cannot reach the server via RCON: {verify.get('error')}",
+                              color=0xFF0000)
+        embed.set_footer(text="RCON connection required for Maze events!")
+        await interaction.edit_original_response(embed=embed)
+        return None
 
     try:
         guild_data = await get_guild_data(str(interaction.guild_id), True, False) or {'servers': []}
@@ -4072,7 +4072,7 @@ class MazeCog(commands.Cog):
         server: str
     ):
         await interaction.response.defer(ephemeral=False)
-        result = await _validate_server_and_rcon(interaction, server, verify_rcon=False)
+        result = await _validate_server_and_rcon(interaction, server)
         if not result:
             return
         await _join_execute_command(interaction, result['guild_data'], result['server'], event_name=MAZE_EVENT_NAME)

@@ -1,5 +1,5 @@
 # cogs/console.py
-# Console — send raw RCON commands to a registered game server
+# Console — send WebRCON commands or prepare a Nitrado Live Console handoff
 #
 # /console server:<autocomplete> command:<text>   — slash command
 # !console <server_name> <command>                — prefix command
@@ -24,6 +24,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from db import DB_PATH
+from helpers.rcon import is_nitrado_rce_mode, NITRADO_RCE_MESSAGE
 
 try:
     from config import THEME_COLOR, THUMBNAIL_URL
@@ -98,9 +99,32 @@ async def _check_access_prefix(ctx: commands.Context, server_id: str) -> tuple[b
 # ── RCON send ─────────────────────────────────────────────────────────────────
 
 async def _rcon_send(host: str, port: int, password: str, command: str, timeout: float = 18.0) -> str:
-    """Use the shared WebRCON sender and its cached working endpoint."""
+    """Use the shared provider-aware RCON sender."""
     from cogs.game_servers import send_rcon_command
     return await send_rcon_command(host, port, password, command, timeout=timeout)
+
+
+def _manual_console_embed(server_name: str, commands: list[str], guild=None) -> discord.Embed:
+    """Prepare copy-ready commands; this embed never claims they were executed."""
+    safe_commands = [command.replace("```", "ˋˋˋ") for command in commands]
+    body = "\n".join(safe_commands)
+    if len(body) > 3500:
+        body = body[:3490] + "\n…"
+    embed = discord.Embed(
+        title="📋 Ready for Nitrado Live Console",
+        description=(
+            "**Not executed.** Nitrado Rust Console Edition does not expose external RCON. "
+            "Copy these commands into your server's **Live Console** in the Nitrado panel.\n\n"
+            f"```\n{body}\n```"
+        ),
+        color=THEME_COLOR,
+    )
+    embed.add_field(name="Server", value=server_name, inline=True)
+    embed.set_footer(text="Manual handoff • No command was sent by the bot")
+    embed.timestamp = discord.utils.utcnow()
+    return embed
+
+
 # ── Embed helpers ─────────────────────────────────────────────────────────────
 
 def _err_embed(title: str, desc: str, guild: discord.Guild | None = None) -> discord.Embed:
@@ -293,7 +317,7 @@ class ConsoleCog(commands.Cog):
 
     # ── /console — slash command ───────────────────────────────────────────────
 
-    @app_commands.command(name="console", description="Send a raw console command to a game server.")
+    @app_commands.command(name="console", description="Send or prepare a console command for a game server.")
     @app_commands.describe(
         server  = "The game server to target",
         command = "The console command to send",
@@ -333,6 +357,13 @@ class ConsoleCog(commands.Cog):
         # Split on newlines or semicolons — always use the numbered embed
         raw_parts = command.splitlines() if "\n" in command else command.split(";")
         cmds = [c.strip() for c in raw_parts if c.strip()]
+
+        if is_nitrado_rce_mode():
+            return await inter.followup.send(
+                embed=_manual_console_embed(server_name, cmds, inter.guild),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
         results: list[tuple[str, str | None]] = []
         for cmd in cmds:
@@ -397,6 +428,12 @@ class ConsoleCog(commands.Cog):
         host        = str(server_row["rcon_host"])
         port        = int(server_row["rcon_port"])
         password    = str(server_row["rcon_password"])
+
+        if is_nitrado_rce_mode():
+            return await ctx.send(
+                embed=_manual_console_embed(server_name, cmds, ctx.guild),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
         # Send immediate feedback
         msg = await ctx.send(embed=discord.Embed(

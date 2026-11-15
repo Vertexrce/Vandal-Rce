@@ -1,5 +1,5 @@
 # cogs/logs.py  (FIXED v2 — 5-second batched console sends + auth levels)
-# Logs Cog — Admin give/spawn detection via persistent WebSocket RCON
+# Logs Cog — Admin give/spawn detection on providers with a supported RCON feed
 #
 # Changes from v1:
 #   • Live console now SENDS a new embed every 5 seconds (instead of editing
@@ -29,6 +29,7 @@ import discord
 from discord.ext import commands, tasks
 
 from db import DB_PATH
+from helpers.rcon import is_nitrado_rce_mode
 try:
     from config import THEME_COLOR, THUMBNAIL_URL, SERVER_NAME
 except ImportError:
@@ -494,7 +495,9 @@ async def _logs_server_listener(
                 continue
 
             connected = True
-            log.info("[Logs] Listening on %s (guild=%d server=%s)", url, guild_id, server_id)
+            from helpers.rcon import register_command_socket, unregister_command_socket
+            register_command_socket(host, port, password, ws, url)
+            log.info("[Logs] Listening on configured WebSocket endpoint (guild=%d server=%s)", guild_id, server_id)
 
             async def _keepalive(ws=ws):
                 """
@@ -523,6 +526,11 @@ async def _logs_server_listener(
                     if stop_event.is_set():
                         break
 
+                    # Route matching command replies to callers using this same
+                    # persistent socket before forwarding the line to the console.
+                    from helpers.rcon import dispatch_command_response
+                    await dispatch_command_response(host, port, password, raw)
+
                     # Every raw line goes to the live console embed — no filtering
                     asyncio.ensure_future(on_line(guild_id, server_id, str(raw)))
 
@@ -541,6 +549,7 @@ async def _logs_server_listener(
                 log.debug("[Logs] Connection dropped for %s: %s", server_id, exc)
             finally:
                 ka.cancel()
+                unregister_command_socket(host, port, password, ws)
                 try:
                     await ws.close()
                 except Exception:
@@ -562,10 +571,9 @@ async def _logs_server_listener(
 
 class LogsCog(commands.Cog):
     """
-    Watches all registered game servers for admin give/spawn events and posts
-    structured embeds to admin_logs_channel.  Also streams every raw console
-    line into fresh batched embeds (one per 5-second window) in
-    console_logs_channel, including auth-level player lists.
+    Watches registered game servers only when the selected provider supports
+    external RCON. Nitrado Rust Console Edition has no external RCON feed, so
+    live give/spawn detection and console streaming are disabled in that mode.
     """
 
     def __init__(self, bot: commands.Bot):
@@ -601,6 +609,18 @@ class LogsCog(commands.Cog):
         await self.bot.wait_until_ready()
 
     async def _refresh_listeners(self):
+        if is_nitrado_rce_mode():
+            for key, task in list(self._listeners.items()):
+                stop_event = self._stop_events.get(key)
+                if stop_event:
+                    stop_event.set()
+                task.cancel()
+            self._listeners.clear()
+            self._stop_events.clear()
+            if not getattr(self, "_nitrado_notice_logged", False):
+                log.info("[Logs] Live RCON logs are disabled: Nitrado Rust Console Edition has no external RCON feed")
+                self._nitrado_notice_logged = True
+            return
         try:
             rows = await _fetchall(
                 "SELECT guild_id, server_id, rcon_host, rcon_port, rcon_password FROM game_servers"
