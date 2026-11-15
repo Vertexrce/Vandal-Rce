@@ -1,923 +1,1060 @@
-"""Snowroams event cog for the Rust Console Edition Discord bot.
+# cogs/snowroams.py — single-round, timed Snowroams event.
+#
+# The bot discovers this cog automatically. All live game actions require a
+# reachable Rust WebRCON endpoint and the server-side Zone/kit plugins.
 
-Load the existing Nuketown cog first; Snowroams reuses its RCON, database,
-coordinate-listener, blacklist, and server-validation helpers.
-"""
+from __future__ import annotations
 
 import asyncio
+import math
 import re
 import time
-import traceback
 from datetime import datetime, timezone
 from typing import Optional
 
+import aiosqlite
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from nuketown import (
-    NuketownRconHelper,
+from db import DB_PATH
+from helpers.database import get_guild_data, set_guild_data
+from helpers.rcon import register_console_listener
+from cogs.koth import (
+    KothRconHelper,
     _db_get_gamertag,
-    _resolve_channel,
+    _db_get_user_clan,
     _server_autocomplete,
-    _validate_server_and_rcon,
-    format_time,
-    get_guild_data,
-    get_user_gamertag,
-    is_user_event_blacklisted,
-    is_user_server_blacklisted,
-    logger,
-    set_guild_data,
     state_manager,
 )
 
 
 EVENT_KEY = "snowroams"
+EVENT_TYPE = "snowroams"
+EVENT_LABEL = "Snowroams"
 SPAWN_COUNT = 12
-COUNTDOWN_SECONDS = 180
-DEFAULT_DURATION_MINUTES = 30
-MAX_DURATION_MINUTES = 480
+ZONE_RADIUS = 4
+MAX_NODE_COUNT = 100
+BRAND_CYAN = 0x00FFFF
+_event_locks: dict[str, asyncio.Lock] = {}
 
-_db_locks: dict[str, asyncio.Lock] = {}
 
-
-def _db_lock(guild_id: str, server_id: str) -> asyncio.Lock:
+def _lock_for(guild_id: str, server_id: str) -> asyncio.Lock:
     key = f"{guild_id}:{server_id}"
-    if key not in _db_locks:
-        _db_locks[key] = asyncio.Lock()
-    return _db_locks[key]
+    if key not in _event_locks:
+        _event_locks[key] = asyncio.Lock()
+    return _event_locks[key]
 
 
-def _monitor_id(guild_id: str, server_id: str) -> str:
-    return f"{guild_id}_{server_id}_snowroams_monitor"
+def _event_for(server_data: dict) -> Optional[dict]:
+    return (server_data.get("snowroamsEvents") or {}).get(EVENT_KEY)
 
 
-def _zone_names(server_id: str) -> list[str]:
-    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", str(server_id))[-24:] or "server"
-    return [f"snowroams_{safe_id}_{i + 1}" for i in range(SPAWN_COUNT)]
-
-
-def _has_permission(interaction: discord.Interaction, server_data: dict) -> bool:
-    roles = server_data.get("roles", {})
-    allowed = {
-        str(value)
-        for key, value in roles.items()
-        if key in ("adminRole", "modsRole", "ownerRole", "consoleAccessRole") and value
-    }
-    return (
-        interaction.user.guild_permissions.administrator
-        or any(str(role.id) in allowed for role in getattr(interaction.user, "roles", []))
+def _same_player(first: str, second: str) -> bool:
+    return state_manager.gamertags_are_similar(
+        str(first or "").casefold().strip(),
+        str(second or "").casefold().strip(),
     )
 
 
-async def _persist(guild_id: str, server_id: str, event: dict) -> bool:
-    async with _db_lock(guild_id, server_id):
-        try:
-            data = await get_guild_data(guild_id, True, False) or {"servers": []}
-            index = next(
-                (i for i, server in enumerate(data.get("servers", []))
-                 if str(server.get("serverId")) == str(server_id)),
-                -1,
-            )
-            if index < 0:
-                return False
-            data["servers"][index].setdefault("snowroamsEvents", {})[EVENT_KEY] = event
-            await set_guild_data(guild_id, data, False)
-            verified = await get_guild_data(guild_id, True, False) or {"servers": []}
-            server = next(
-                (item for item in verified.get("servers", [])
-                 if str(item.get("serverId")) == str(server_id)),
-                None,
-            )
-            saved = (server or {}).get("snowroamsEvents", {}).get(EVENT_KEY)
-            return bool(saved and saved.get("createdAt") == event.get("createdAt"))
-        except Exception as exc:
-            logger.error(f"[Snowroams] Database save failed: {exc}")
-            return False
+def _safe_coordinates(coords: dict) -> dict[str, float]:
+    values = {key: float(coords[key]) for key in ("x", "y", "z")}
+    if not all(math.isfinite(value) and abs(value) <= 10000 for value in values.values()):
+        raise ValueError("Coordinates are outside the valid game-world range.")
+    return values
 
 
-def _command_failed(result: dict) -> bool:
-    if not result.get("success"):
-        return True
-    text = str(result.get("result") or "").casefold()
-    return any(value in text for value in (
-        "unknown command", "invalid command", "not authorized",
-        "permission denied", "could not find", "error:",
-    ))
+def _safe_game_text(value: str, max_length: int = 64) -> str:
+    """Remove RCON/control delimiters from names used inside console messages."""
+    cleaned = re.sub(r'["\\;\r\n<>]', "", str(value or ""))
+    return " ".join(cleaned.split())[:max_length].strip()
 
 
-async def _create_safe_zones(server_data: dict, spawn_points: list) -> tuple[bool, list[str], str | None]:
-    names = _zone_names(server_data.get("serverId", ""))
-    created = []
-    for index, spawn in enumerate(spawn_points):
-        coords = (spawn or {}).get("coordinates")
-        if not coords:
-            return False, created, f"Spawn {index + 1} has no coordinates."
-        name = names[index]
-        result = await NuketownRconHelper.create_zone(server_data, name, coords, size=4)
-        if _command_failed(result):
-            return False, created, f"Could not create spawn safety zone {index + 1}."
-        created.append(name)
-        for prop, value in (
-            ("color", '"(0,255,0)"'),
-            ("radiationdamage", 0),
-            ("allowbuilding", 0),
-            ("allowbuildingdamage", 0),
-            ("allowpvpdamage", 0),
-        ):
-            result = await NuketownRconHelper.edit_zone(server_data, name, prop, value)
-            if _command_failed(result):
-                return False, created, f"Could not configure safety zone {index + 1} ({prop})."
-    return True, created, None
+def _parse_player_kill(message: str) -> tuple[Optional[str], Optional[str]]:
+    """Parse a victim and optional killer from a player-style death log line."""
+    patterns = (
+        re.compile(
+            r'"([^"]+)"(?:\[[^\]]+\])?\s+was\s+killed\s+by\s+"([^"]+)"(?:\[[^\]]+\])?',
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r'(?:^|\]\s*)"?([^"\[\n]+?)"?(?:\[[^\]]+\])?'
+            r'\s+was\s+killed\s+by\s+"?([^"\[\n]+?)"?'
+            r'(?:\[[^\]]+\])?\s*$',
+            re.IGNORECASE,
+        ),
+    )
+    for pattern in patterns:
+        match = pattern.search(str(message or ""))
+        if not match:
+            continue
+        victim, killer = (part.strip().strip('"') for part in match.groups())
+        if len(victim) > 1 and len(killer) > 1:
+            return victim, killer
+    death_patterns = (
+        re.compile(r'"([^"]+)"(?:\[[^\]]+\])?\s+(?:died|was\s+killed\s+by)', re.IGNORECASE),
+        re.compile(
+            r'(?:^|\]\s*)"?([^"\[\n]+?)"?(?:\[[^\]]+\])?'
+            r'\s+(?:died|was\s+killed\s+by)(?:\s|$)',
+            re.IGNORECASE,
+        ),
+    )
+    for pattern in death_patterns:
+        match = pattern.search(str(message or ""))
+        if match:
+            victim = match.group(1).strip().strip('"')
+            if len(victim) > 1:
+                return victim, None
+    return None, None
 
 
-async def _delete_safe_zones(server_data: dict, event: dict) -> None:
-    names = event.get("zoneNames") or _zone_names(server_data.get("serverId", ""))
-    for name in names:
-        try:
-            await NuketownRconHelper.delete_zone(server_data, name)
-        except Exception as exc:
-            logger.error(f"[Snowroams] Could not delete zone {name}: {exc}")
+async def _save_event(guild_id: str, server_id: str, event_data: dict) -> bool:
+    guild_data = await get_guild_data(guild_id, True, False) or {"servers": []}
+    index = next(
+        (i for i, server in enumerate(guild_data.get("servers", []))
+         if str(server.get("serverId")) == str(server_id)),
+        -1,
+    )
+    if index < 0:
+        return False
+    guild_data["servers"][index].setdefault("snowroamsEvents", {})[EVENT_KEY] = event_data
+    await set_guild_data(guild_id, guild_data, False)
+    return True
 
 
-def _node_positions(center: dict, amount: int) -> list[dict]:
-    offsets = [(0, 0)]
-    ring = 1
-    while len(offsets) < amount:
-        for dx in range(-ring, ring + 1):
-            offsets.append((dx, -ring))
-            if len(offsets) >= amount:
-                break
-        if len(offsets) < amount:
-            for dz in range(-ring + 1, ring + 1):
-                offsets.append((ring, dz))
-                if len(offsets) >= amount:
-                    break
-        if len(offsets) < amount:
-            for dx in range(ring - 1, -ring - 1, -1):
-                offsets.append((dx, ring))
-                if len(offsets) >= amount:
-                    break
-        if len(offsets) < amount:
-            for dz in range(ring - 1, -ring, -1):
-                offsets.append((-ring, dz))
-                if len(offsets) >= amount:
-                    break
-        ring += 1
-    return [
-        {
-            "x": round(float(center["x"]) + dx * 6, 2),
-            "y": round(float(center["y"]), 2),
-            "z": round(float(center["z"]) + dz * 6, 2),
-        }
-        for dx, dz in offsets[:amount]
-    ]
-
-
-async def _spawn_nodes(server_data: dict, event: dict) -> tuple[int, str | None]:
-    setup = event.get("setupData", {})
-    node_type = setup.get("nodeType")
-    amount = int(setup.get("nodeAmount", 0) or 0)
-    center = setup.get("nodeCoordinates")
-    if node_type not in ("metal-ore", "sulfur-ore") or not center or amount < 1:
-        return 0, "Resource-node setup is incomplete."
-    count = 0
-    for coords in _node_positions(center, amount):
-        command = f"entity.spawn {node_type} {coords['x']},{coords['y']},{coords['z']}"
-        try:
-            result = await NuketownRconHelper.send_command(server_data, command, 2)
-            if _command_failed(result):
-                logger.error(f"[Snowroams] Node spawn failed at {coords}: {result}")
-            else:
-                count += 1
-        except Exception as exc:
-            logger.error(f"[Snowroams] Node spawn failed at {coords}: {exc}")
-        await asyncio.sleep(0.25)
-    if count == amount:
-        return count, None
-    return count, f"Spawned {count}/{amount} configured resource nodes."
-
-
-async def _remove_participant_roles(guild: discord.Guild, event: dict) -> None:
-    role_id = event.get("setupData", {}).get("participantRoleId")
-    role = guild.get_role(int(role_id)) if role_id else None
-    if not role:
-        return
-    for participant in event.get("participants", []):
-        try:
-            member_id = int(participant.get("discordId", 0))
-            member = guild.get_member(member_id)
-            if not member:
-                try:
-                    member = await guild.fetch_member(member_id)
-                except discord.NotFound:
-                    continue
-            if role in member.roles:
-                await member.remove_roles(role, reason="Snowroams event ended")
-        except Exception as exc:
-            logger.error(f"[Snowroams] Could not remove participant role: {exc}")
-
-
-async def _end_event(
-    guild: discord.Guild,
-    server_data: dict,
-    event: dict,
-    message: str = "The Snowroams event has ended.",
+async def _record_leaderboard(
+    guild_id: str,
+    server_id: str,
+    clans: list[str],
+    winner: Optional[str],
 ) -> None:
-    await _delete_safe_zones(server_data, event)
-    await _remove_participant_roles(guild, event)
-    event.update({
-        "active": False,
-        "countdownActive": False,
-        "participants": [],
-        "zoneNames": [],
-        "stoppedAt": int(time.time()),
-    })
-    await _persist(str(guild.id), str(server_data.get("serverId", "")), event)
-    try:
-        await NuketownRconHelper.announce(
-            server_data,
-            f'<color=cyan><b><size=40>[SNOWROAMS]</size></b></color> <size=35>{message}</size>',
-        )
-    except Exception as exc:
-        logger.error(f"[Snowroams] End announcement failed: {exc}")
-    channel_id = event.get("embedChannelId")
-    if channel_id:
-        try:
-            channel = await _resolve_channel(guild, int(channel_id))
-            if channel:
-                await channel.send(embed=discord.Embed(
-                    title="❄️ Snowroams Ended",
-                    description="The event ended; participants and temporary safe zones were cleared.",
-                    color=0x00FFFF,
-                    timestamp=datetime.now(timezone.utc),
-                ))
-        except Exception as exc:
-            logger.error(f"[Snowroams] End Discord message failed: {exc}")
-
-
-async def _event_monitor(guild: discord.Guild, server_data: dict, monitor_id: str) -> None:
-    guild_id = str(guild.id)
-    server_id = str(server_data.get("serverId", ""))
-    try:
-        while True:
-            await asyncio.sleep(3)
-            data = await get_guild_data(guild_id, True, False) or {"servers": []}
-            server = next(
-                (item for item in data.get("servers", [])
-                 if str(item.get("serverId")) == server_id),
-                None,
+    """Write one participation per clan and one point/win for the winner."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS event_leaderboard (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                server_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                event_name TEXT NOT NULL,
+                gamer_tag TEXT NOT NULL,
+                points INTEGER DEFAULT 0,
+                wins INTEGER DEFAULT 0,
+                participations INTEGER DEFAULT 0,
+                UNIQUE(guild_id, server_id, event_type, event_name, gamer_tag)
             )
-            if not server:
-                state_manager.remove_monitor(monitor_id)
-                return
-            for key in ("rcon_host", "rcon_port", "rcon_password"):
-                if key in server_data:
-                    server[key] = server_data[key]
-            event = server.get("snowroamsEvents", {}).get(EVENT_KEY)
-            if not event or not event.get("active"):
-                state_manager.remove_monitor(monitor_id)
-                return
+            """
+        )
+        for clan in clans:
+            is_winner = clan == winner
+            await db.execute(
+                """
+                INSERT INTO event_leaderboard
+                    (guild_id, server_id, event_type, event_name, gamer_tag,
+                     points, wins, participations)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT(guild_id, server_id, event_type, event_name, gamer_tag)
+                DO UPDATE SET
+                    points = points + excluded.points,
+                    wins = wins + excluded.wins,
+                    participations = participations + 1
+                """,
+                (
+                    int(guild_id), str(server_id), EVENT_TYPE, EVENT_LABEL,
+                    clan, 1 if is_winner else 0, 1 if is_winner else 0,
+                ),
+            )
+        await db.commit()
 
-            now = int(time.time())
-            if event.get("countdownActive"):
-                remaining = max(0, int(event.get("countdownEndsAt", now)) - now)
-                event["countdownRemaining"] = remaining
-                sent = event.setdefault("countdownStepsTriggered", [])
-                for step in (180, 60, 30, 10):
-                    if remaining <= step and step not in sent:
-                        sent.append(step)
-                        try:
-                            await NuketownRconHelper.announce(
-                                server,
-                                f'<color=yellow><b><size=40>[SNOWROAMS]</size></b></color> '
-                                f'<size=35>Event starting in {format_time(step)}!</size>',
-                            )
-                        except Exception:
-                            pass
-                if remaining > 0:
-                    await _persist(guild_id, server_id, event)
-                    continue
 
-                event["countdownActive"] = False
-                event["startedAt"] = now
-                event["eventEndsAt"] = now + int(event.get("durationSeconds", 1800))
-                event["resourcesSpawned"] = True
-                await _persist(guild_id, server_id, event)
-                spawned, error = await _spawn_nodes(server, event)
-                event["nodesSpawned"] = spawned
-                await _persist(guild_id, server_id, event)
-                if error:
-                    logger.error(f"[Snowroams] {error}")
-                try:
-                    await NuketownRconHelper.announce(
-                        server,
-                        '<color=cyan><b><size=40>[SNOWROAMS]</size></b></color> '
-                        '<size=35>The Snowroams event has started!</size>',
-                    )
-                except Exception as exc:
-                    logger.error(f"[Snowroams] Start announcement failed: {exc}")
-                if event.get("embedChannelId"):
-                    try:
-                        channel = await _resolve_channel(guild, int(event["embedChannelId"]))
-                        if channel:
-                            text = (
-                                f"Snowroams is live for **{event.get('durationMinutes', 30)} minutes**. "
-                                f"Spawned **{spawned}/{event.get('setupData', {}).get('nodeAmount', 0)}** nodes."
-                            )
-                            if error:
-                                text += f"\n\n⚠️ {error}"
-                            await channel.send(embed=discord.Embed(
-                                title="❄️ Snowroams Started",
-                                description=text,
-                                color=0x00FFFF,
-                                timestamp=datetime.now(timezone.utc),
-                            ))
-                    except Exception as exc:
-                        logger.error(f"[Snowroams] Start Discord message failed: {exc}")
-                continue
-
-            if int(event.get("eventEndsAt", 0) or 0) <= now:
-                await _end_event(
-                    guild, server, event,
-                    "The Snowroams event duration has expired.",
-                )
-                state_manager.remove_monitor(monitor_id)
-                return
-    except asyncio.CancelledError:
+async def _handle_console_message(guild_id: str, server_id: str, message: str) -> None:
+    victim_name, killer_name = _parse_player_kill(message)
+    if not victim_name:
         return
+    try:
+        guild_data = await get_guild_data(guild_id, True, False) or {}
+        server_index = next(
+            (i for i, server in enumerate(guild_data.get("servers", []))
+             if str(server.get("serverId")) == str(server_id)),
+            -1,
+        )
+        if server_index < 0:
+            return
+        server_data = guild_data["servers"][server_index]
+        event_data = _event_for(server_data)
+        if not event_data or not event_data.get("active"):
+            return
+
+        participants = event_data.get("participants") or []
+        victim = next(
+            (p for p in participants
+             if _same_player(victim_name, p.get("gamertag", ""))),
+            None,
+        )
+        if not victim or victim.get("isDead"):
+            return
+
+        victim["isDead"] = True
+        victim["deaths"] = int(victim.get("deaths", 0)) + 1
+        victim["deathTime"] = int(time.time())
+
+        killer = next(
+            (p for p in participants
+             if _same_player(killer_name or "", p.get("gamertag", ""))
+             and p is not victim),
+            None,
+        )
+        # NPCs, environmental deaths, nonparticipants, and friendly-fire kills
+        # are not credited to a team.
+        if killer and str(killer.get("clan", "")).casefold() != str(victim.get("clan", "")).casefold():
+            killer["kills"] = int(killer.get("kills", 0)) + 1
+            victim["lastKilledBy"] = killer.get("gamertag")
+        else:
+            victim["lastKilledBy"] = killer_name or "environment"
+
+        server_data.setdefault("snowroamsEvents", {})[EVENT_KEY] = event_data
+        guild_data["servers"][server_index] = server_data
+        await set_guild_data(guild_id, guild_data, False)
     except Exception as exc:
-        logger.error(f"[Snowroams] Event monitor failed: {exc}")
-        logger.error(traceback.format_exc())
-        state_manager.remove_monitor(monitor_id)
-
-
-def _start_monitor(guild: discord.Guild, server_data: dict) -> None:
-    monitor_id = _monitor_id(str(guild.id), str(server_data.get("serverId", "")))
-    task = asyncio.create_task(_event_monitor(guild, server_data, monitor_id))
-    state_manager.add_monitor(monitor_id, {"task": task})
+        print(f"[Snowroams] Kill listener error: {exc}")
 
 
 class SnowroamsSetupView(discord.ui.View):
-    def __init__(self, server_data: dict, guild_id: str, event: dict, message_ref: list):
+    """Staff panel for capturing twelve gate spawns and a node-spawn center."""
+
+    def __init__(
+        self,
+        bot: commands.Bot,
+        server_data: dict,
+        guild_id: str,
+        owner_id: int,
+    ):
         super().__init__(timeout=1800)
+        self.bot = bot
         self.server_data = server_data
-        self.guild_id = guild_id
-        self.event = event
-        self.message_ref = message_ref
-        self.spawns = list(event.get("spawnPoints", []))
-        self.spawns = (self.spawns + [None] * SPAWN_COUNT)[:SPAWN_COUNT]
-        self.node_coords = event.get("setupData", {}).get("nodeCoordinates")
-        self.cooldowns = {}
-        self._refresh()
-
-    def _refresh(self):
-        self.clear_items()
+        self.guild_id = str(guild_id)
+        self.owner_id = int(owner_id)
+        self.message: Optional[discord.Message] = None
         for index in range(SPAWN_COUNT):
-            configured = bool(self.spawns[index])
             button = discord.ui.Button(
-                label=f"Spawn {index + 1}" + (" ✅" if configured else ""),
-                custom_id=f"snowroams_spawn_{index + 1}",
-                emoji="✅" if configured else "📍",
-                style=discord.ButtonStyle.success if configured else discord.ButtonStyle.secondary,
-                disabled=configured,
+                label=f"Gate {index + 1}",
+                style=discord.ButtonStyle.secondary,
                 row=index // 4,
+                custom_id=f"snowroams_spawn_{index + 1}",
             )
-            button.callback = self._spawn_callback(index)
+            button.callback = self._make_callback(index)
             self.add_item(button)
-        button = discord.ui.Button(
-            label="Set Node Location" + (" ✅" if self.node_coords else ""),
-            custom_id="snowroams_node_location",
-            emoji="✅" if self.node_coords else "⛏️",
-            style=discord.ButtonStyle.success if self.node_coords else discord.ButtonStyle.primary,
-            disabled=bool(self.node_coords),
-            row=3,
-        )
-        button.callback = self._node_callback
-        self.add_item(button)
 
-    def _spawn_callback(self, index: int):
+        node_button = discord.ui.Button(
+            label="Set Node Center",
+            emoji="⛏️",
+            style=discord.ButtonStyle.primary,
+            row=3,
+            custom_id="snowroams_node_center",
+        )
+        node_button.callback = self._make_callback(None)
+        self.add_item(node_button)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if int(interaction.user.id) != self.owner_id:
+            await interaction.response.send_message(
+                "Only the person who opened this setup panel can capture its positions.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    def _make_callback(self, spawn_index: Optional[int]):
         async def callback(interaction: discord.Interaction):
-            await self._capture(interaction, index)
+            await self._capture_position(interaction, spawn_index)
         return callback
 
-    async def _node_callback(self, interaction: discord.Interaction):
-        await self._capture(interaction, None)
-
-    async def _capture(self, interaction: discord.Interaction, index: Optional[int]):
-        if not _has_permission(interaction, self.server_data):
-            await interaction.response.send_message("Only event staff can configure Snowroams.", ephemeral=True)
-            return
-        user_id = str(interaction.user.id)
-        if time.time() * 1000 - self.cooldowns.get(user_id, 0) < 2500:
-            await interaction.response.send_message("Please wait before another coordinate request.", ephemeral=True)
-            return
-        self.cooldowns[user_id] = time.time() * 1000
-        server_id = str(self.server_data.get("serverId", ""))
-        gamertag = await _db_get_gamertag(int(self.guild_id), interaction.user.id, server_id)
-        if not gamertag:
-            await interaction.response.send_message("Link your gamertag with `/link` first.", ephemeral=True)
-            return
+    async def _capture_position(
+        self,
+        interaction: discord.Interaction,
+        spawn_index: Optional[int],
+    ) -> None:
         await interaction.response.defer(ephemeral=True)
-        target = f"Spawn {index + 1}" if index is not None else "node location"
-        status = None
-        try:
-            status = await interaction.channel.send(
-                embed=discord.Embed(description=f"⏳ Capturing {target} for `{gamertag}`…", color=0xFFFF00)
+        server_id = str(self.server_data.get("serverId", ""))
+        gamertag = await _db_get_gamertag(
+            int(self.guild_id), int(interaction.user.id), server_id
+        )
+        if not gamertag:
+            await interaction.followup.send(
+                "Link your in-game name with `/link` before capturing positions.",
+                ephemeral=True,
             )
-        except Exception:
-            pass
+            return
         try:
             coords = await asyncio.wait_for(
-                NuketownRconHelper.get_position_direct(self.server_data, gamertag, timeout=12),
+                KothRconHelper.get_position_direct(
+                    self.server_data, gamertag, timeout=12
+                ),
                 timeout=15,
             )
-            if index is None:
-                self.node_coords = coords
-                self.event.setdefault("setupData", {})["nodeCoordinates"] = coords
-            else:
-                self.spawns[index] = {
-                    "spawnIndex": index,
-                    "spawnNumber": index + 1,
-                    "coordinates": coords,
-                    "configuredAt": time.time() * 1000,
+            async with _lock_for(self.guild_id, server_id):
+                fresh = await get_guild_data(self.guild_id, True, False) or {}
+                server = next(
+                    (s for s in fresh.get("servers", [])
+                     if str(s.get("serverId")) == server_id),
+                    None,
+                )
+                if not server:
+                    raise RuntimeError("The server was not found in the saved bot data.")
+                event_data = _event_for(server) or {}
+                if event_data.get("active"):
+                    raise RuntimeError("Stop the active Snowroams event before changing its setup.")
+                points = event_data.setdefault("spawnPoints", [None] * SPAWN_COUNT)
+                while len(points) < SPAWN_COUNT:
+                    points.append(None)
+                point = {
+                    "coordinates": _safe_coordinates(coords),
+                    "configuredAt": int(time.time()),
                 }
-            self.event["spawnPoints"] = self.spawns
-            if not await _persist(self.guild_id, server_id, self.event):
-                raise RuntimeError("Database did not confirm the coordinate save.")
-            self._refresh()
-            done = sum(bool(point) for point in self.spawns)
-            description = (
-                f"✅ {target} saved at ({coords['x']:.2f}, {coords['y']:.2f}, {coords['z']:.2f}).\n\n"
-                f"Player spawns: **{done}/{SPAWN_COUNT}** • Node location: **{'✅' if self.node_coords else '❌'}**"
+                if spawn_index is None:
+                    event_data.setdefault("setupData", {})["nodeCenter"] = point["coordinates"]
+                    response = "Node spawn center saved."
+                else:
+                    points[spawn_index] = point
+                    response = f"Gate {spawn_index + 1} saved."
+                server.setdefault("snowroamsEvents", {})[EVENT_KEY] = event_data
+                fresh["servers"][
+                    next(i for i, s in enumerate(fresh["servers"]) if str(s.get("serverId")) == server_id)
+                ] = server
+                await set_guild_data(self.guild_id, fresh, False)
+
+            configured = sum(bool(p) for p in (_event_for(server) or {}).get("spawnPoints", []))
+            if self.message:
+                event_data = _event_for(server) or {}
+                node_ready = bool((event_data.get("setupData") or {}).get("nodeCenter"))
+                embed = self._setup_embed(configured, node_ready)
+                await self.message.edit(embed=embed, view=self)
+            await interaction.followup.send(
+                f"✅ {response} Coordinates: "
+                f"`{coords['x']:.1f}, {coords['y']:.1f}, {coords['z']:.1f}`",
+                ephemeral=True,
             )
-            if status:
-                await status.edit(embed=discord.Embed(description=description, color=0x00FF00))
-            message = self.message_ref[0] if self.message_ref else None
-            if message and done == SPAWN_COUNT and self.node_coords:
-                self.stop()
-                await message.edit(embed=discord.Embed(
-                    title="✅ Snowroams Setup Complete",
-                    description="All 12 player spawns and the resource-node location are saved. Use `/snowroams start`.",
-                    color=0x00FF00,
-                ), view=None)
-            elif message:
-                await message.edit(embed=discord.Embed(
-                    title="❄️ Snowroams Setup",
-                    description=description + "\n\nCapture the remaining positions with the buttons.",
-                    color=0x00FFFF,
-                ), view=self)
         except Exception as exc:
-            logger.error(f"[Snowroams Setup] Coordinate capture failed: {exc}")
-            if status:
-                try:
-                    await status.edit(embed=discord.Embed(description=f"❌ Could not save {target}: {exc}", color=0xFF0000))
-                except Exception:
-                    pass
-            try:
-                await interaction.followup.send(f"Could not save {target}: {exc}", ephemeral=True)
-            except Exception:
-                pass
+            await interaction.followup.send(
+                f"Could not capture that position: {exc}\n"
+                "Make sure you are online in-game and standing at the intended spot.",
+                ephemeral=True,
+            )
 
-    async def on_timeout(self):
-        message = self.message_ref[0] if self.message_ref else None
-        if message:
-            try:
-                await message.edit(
-                    embed=discord.Embed(description="Setup timed out. Run `/snowroams setup` again.", color=0xFF0000),
-                    view=None,
-                )
-            except Exception:
-                pass
-
-
-async def _setup_event(
-    interaction: discord.Interaction,
-    server: dict,
-    channel: discord.TextChannel,
-    node_type: str,
-    amount: int,
-    participant_role: Optional[discord.Role],
-    ping_role: Optional[discord.Role],
-):
-    if not _has_permission(interaction, server):
-        await interaction.edit_original_response(embed=discord.Embed(description="You don't have permission to set up Snowroams.", color=0xFF0000))
-        return
-    if server.get("snowroamsEvents", {}).get(EVENT_KEY):
-        await interaction.edit_original_response(embed=discord.Embed(
-            description="Snowroams is already configured. Use `/snowroams remove` before creating a new setup.",
-            color=0xFF0000,
-        ))
-        return
-    event = {
-        "active": False,
-        "countdownActive": False,
-        "setupData": {
-            "announcementChannelId": str(channel.id),
-            "nodeType": node_type,
-            "nodeAmount": int(amount),
-            "participantRoleId": str(participant_role.id) if participant_role else None,
-            "pingRoleId": str(ping_role.id) if ping_role else None,
-        },
-        "spawnPoints": [None] * SPAWN_COUNT,
-        "participants": [],
-        "createdAt": int(time.time()),
-        "createdBy": str(interaction.user.id),
-        "embedChannelId": str(channel.id),
-    }
-    if not await _persist(str(interaction.guild_id), str(server.get("serverId")), event):
-        await interaction.edit_original_response(embed=discord.Embed(description="Could not save Snowroams setup.", color=0xFF0000))
-        return
-    title = "Metal Node" if node_type == "metal-ore" else "Sulfur Node"
-    embed = discord.Embed(
-        title="❄️ Snowroams — Setup",
-        description=(
-            "Capture 12 player spawn positions and one resource-node location. "
-            "The spawn zones will be green spheres, size 4, with building and PvP disabled."
-        ),
-        color=0x00FFFF,
-    )
-    embed.add_field(name="Resource", value=title, inline=True)
-    embed.add_field(name="Amount", value=str(amount), inline=True)
-    embed.add_field(name="Announcement Channel", value=channel.mention, inline=True)
-    embed.add_field(name="Progress", value=f"Player spawns: 0/{SPAWN_COUNT} • Node location: ❌", inline=False)
-    ref = [None]
-    view = SnowroamsSetupView(server, str(interaction.guild_id), event, ref)
-    ref[0] = await interaction.edit_original_response(embed=embed, view=view)
-
-
-async def _start_event(
-    interaction: discord.Interaction,
-    server: dict,
-    duration: int,
-    kit: str,
-    kit_limit: int,
-):
-    if not _has_permission(interaction, server):
-        await interaction.edit_original_response(embed=discord.Embed(description="You don't have permission to start Snowroams.", color=0xFF0000))
-        return
-    event = server.get("snowroamsEvents", {}).get(EVENT_KEY)
-    if not event:
-        await interaction.edit_original_response(embed=discord.Embed(description="Run `/snowroams setup` first.", color=0xFF0000))
-        return
-    spawns = event.get("spawnPoints", [])
-    if len(spawns) != SPAWN_COUNT or any(not point for point in spawns):
-        await interaction.edit_original_response(embed=discord.Embed(description="Configure all 12 spawns first.", color=0xFF0000))
-        return
-    if not event.get("setupData", {}).get("nodeCoordinates"):
-        await interaction.edit_original_response(embed=discord.Embed(description="Configure the node location first.", color=0xFF0000))
-        return
-    if event.get("active"):
-        await interaction.edit_original_response(embed=discord.Embed(description="Snowroams is already active.", color=0xFF0000))
-        return
-    ok, names, error = await _create_safe_zones(server, spawns)
-    if not ok:
-        for name in names:
-            try:
-                await NuketownRconHelper.delete_zone(server, name)
-            except Exception:
-                pass
-        await interaction.edit_original_response(embed=discord.Embed(
-            title="❌ Could Not Create Spawn Zones",
-            description=f"{error}\n\nSnowroams was not started.",
-            color=0xFF0000,
-        ))
-        return
-    now = int(time.time())
-    event.update({
-        "active": True,
-        "countdownActive": True,
-        "countdownEndsAt": now + COUNTDOWN_SECONDS,
-        "countdownRemaining": COUNTDOWN_SECONDS,
-        "countdownStepsTriggered": [],
-        "durationMinutes": int(duration),
-        "durationSeconds": int(duration) * 60,
-        "eventEndsAt": None,
-        "startedAt": None,
-        "startedBy": str(interaction.user.id),
-        "kit": kit,
-        "kitLimit": int(kit_limit),
-        "participants": [],
-        "zoneNames": names,
-        "resourcesSpawned": False,
-        "nodesSpawned": 0,
-    })
-    if not await _persist(str(interaction.guild_id), str(server.get("serverId")), event):
-        for name in names:
-            try:
-                await NuketownRconHelper.delete_zone(server, name)
-            except Exception:
-                pass
-        await interaction.edit_original_response(embed=discord.Embed(description="Could not save event state; temporary zones were removed.", color=0xFF0000))
-        return
-    channel_id = event.get("embedChannelId")
-    if channel_id:
-        try:
-            channel = await _resolve_channel(interaction.guild, int(channel_id))
-            if channel:
-                ping_id = event.get("setupData", {}).get("pingRoleId")
-                await channel.send(
-                    content=f"<@&{ping_id}>" if ping_id else None,
-                    embed=discord.Embed(
-                        title="❄️ Snowroams Starting",
-                        description=(
-                            f"Starts in **{format_time(COUNTDOWN_SECONDS)}**. One round, **{duration} minutes**, "
-                            f"kit **{kit}** ({kit_limit} grants per player). No minimum team count."
-                        ),
-                        color=0x00FFFF,
-                    ),
-                )
-        except Exception as exc:
-            logger.error(f"[Snowroams] Start Discord message failed: {exc}")
-    try:
-        await NuketownRconHelper.announce(
-            server,
-            f'<color=yellow><b><size=40>[SNOWROAMS]</size></b></color> '
-            f'<size=35>Snowroams begins in {format_time(COUNTDOWN_SECONDS)}! Use /snowroams join.</size>',
+    def _setup_embed(self, configured: int, node_ready: bool) -> discord.Embed:
+        embed = discord.Embed(
+            title="❄️ Snowroams Setup",
+            description=(
+                f"Capture all **12 gate/spawn points** by standing at each location "
+                "in-game and clicking its button. Each point becomes a green, "
+                "4-unit spherical no-build/no-PvP zone while the event runs.\n\n"
+                "Set **Node Center** if you want event ore nodes; nodes are placed "
+                "around that point, outside the spawn-zone radius."
+            ),
+            color=BRAND_CYAN,
         )
-    except Exception as exc:
-        logger.error(f"[Snowroams] Countdown announcement failed: {exc}")
-    _start_monitor(interaction.guild, server)
-    await interaction.edit_original_response(embed=discord.Embed(
-        title="❄️ Snowroams Countdown Started",
-        description=(
-            f"Duration: **{duration} minutes** • Kit: **{kit}** • Kit grants: **{kit_limit}**\n"
-            f"One round • 12 safe spawn zones • no gates or minimum teams."
-        ),
-        color=0x00FF00,
-    ))
+        embed.add_field(name="Gate points", value=f"{configured}/{SPAWN_COUNT}", inline=True)
+        embed.add_field(name="Node center", value="✅ Set" if node_ready else "Optional", inline=True)
+        embed.add_field(name="Server", value=self.server_data.get("serverName", "Unknown"), inline=True)
+        embed.set_footer(text="Panel expires in 30 minutes • click a button again to replace a position")
+        return embed
 
-
-async def _join_event(interaction: discord.Interaction, server: dict):
-    guild_id = str(interaction.guild_id)
-    server_id = str(server.get("serverId", ""))
-    user_id = str(interaction.user.id)
-    if is_user_event_blacklisted(interaction.user.roles, server) or is_user_server_blacklisted(interaction.user.roles, server):
-        await interaction.edit_original_response(embed=discord.Embed(description="You are not allowed to join this server's events.", color=0xFF0000))
-        return
-    gamertag = get_user_gamertag(server, user_id) or await _db_get_gamertag(
-        int(guild_id), int(user_id), server_id
-    )
-    if not gamertag:
-        await interaction.edit_original_response(embed=discord.Embed(description="Link your gamertag with `/link` first.", color=0xFF0000))
-        return
-    async with state_manager.get_join_lock(server_id):
-        data = await get_guild_data(guild_id, True, False) or {"servers": []}
-        index = next(
-            (i for i, item in enumerate(data.get("servers", []))
-             if str(item.get("serverId")) == server_id),
-            -1,
-        )
-        if index < 0:
-            await interaction.edit_original_response(embed=discord.Embed(description="Server not found.", color=0xFF0000))
-            return
-        event = data["servers"][index].get("snowroamsEvents", {}).get(EVENT_KEY)
-        if not event or not event.get("active"):
-            await interaction.edit_original_response(embed=discord.Embed(description="Snowroams is not open.", color=0xFF0000))
-            return
-        participants = event.setdefault("participants", [])
-        participant = next(
-            (p for p in participants
-             if str(p.get("discordId")) == user_id
-             or str(p.get("gamertag", "")).casefold() == gamertag.casefold()),
-            None,
-        )
-        if participant and not participant.get("isDead", False):
-            await interaction.edit_original_response(embed=discord.Embed(description="You're already alive in Snowroams. Rejoin after you die and respawn.", color=0xFF0000))
-            return
-        if not participant and not event.get("countdownActive"):
-            await interaction.edit_original_response(embed=discord.Embed(description="New participants can join during the countdown; live rejoining is for eliminated participants.", color=0xFF0000))
-            return
-        kit_limit = int(event.get("kitLimit", 1))
-        grants = int((participant or {}).get("kitGrants", 0))
-        if grants >= kit_limit:
-            await interaction.edit_original_response(embed=discord.Embed(description=f"You used all {kit_limit} kit grants for this event.", color=0xFF0000))
-            return
-        if participant:
-            spawn_index = int(participant.get("assignedSpawn", 0)) % SPAWN_COUNT
-        else:
-            occupied = {int(p.get("assignedSpawn", -1)) for p in participants}
-            spawn_index = next((i for i in range(SPAWN_COUNT) if i not in occupied), len(participants) % SPAWN_COUNT)
-        spawn = event.get("spawnPoints", [])[spawn_index]
-        coords = (spawn or {}).get("coordinates")
-        if not coords:
-            await interaction.edit_original_response(embed=discord.Embed(description="Assigned spawn is not configured.", color=0xFF0000))
-            return
-
-        # No kill or forced respawn: the player must be alive and online already.
-        teleport = await NuketownRconHelper.teleport_player(server, gamertag, coords)
-        if not teleport.get("success"):
-            await interaction.edit_original_response(embed=discord.Embed(
-                title="❌ Join Failed",
-                description=f"Be alive and online, then try `/snowroams join` again. {teleport.get('error', '')}",
-                color=0xFF0000,
-            ))
-            return
-        kit_result = await NuketownRconHelper.give_kit(server, gamertag, event.get("kit", "KOTH"))
-        if not kit_result.get("success"):
-            await interaction.edit_original_response(embed=discord.Embed(description="Teleported, but the kit was not confirmed. Ask an event admin.", color=0xE67E22))
-            return
-        if participant is None:
-            participant = {
-                "discordId": user_id,
-                "gamertag": gamertag,
-                "assignedSpawn": spawn_index,
-                "isDead": False,
-                "deaths": 0,
-                "kills": 0,
-                "kitGrants": 0,
-                "joinedAt": time.time() * 1000,
-            }
-            participants.append(participant)
-        participant["isDead"] = False
-        participant["kitGrants"] = grants + 1
-        participant["lastRejoinedAt"] = time.time() * 1000
-        data["servers"][index]["snowroamsEvents"][EVENT_KEY] = event
-        await set_guild_data(guild_id, data, False)
-        role_id = event.get("setupData", {}).get("participantRoleId")
-        if role_id:
+    async def on_timeout(self) -> None:
+        if self.message:
             try:
-                role = interaction.guild.get_role(int(role_id))
-                if role:
-                    await interaction.user.add_roles(role, reason="Joined Snowroams")
-            except Exception as exc:
-                logger.error(f"[Snowroams] Could not assign participant role: {exc}")
-        await interaction.edit_original_response(embed=discord.Embed(
-            title="❄️ Joined Snowroams",
-            description=f"Spawn {spawn_index + 1} • Kit grants used: {participant['kitGrants']}/{kit_limit}.",
-            color=0x00FF00,
-        ))
+                await self.message.edit(view=None)
+            except (discord.HTTPException, discord.NotFound):
+                pass
 
 
 class SnowroamsCog(commands.Cog):
-    def __init__(self, bot: commands.Bot):
-        self.bot = bot
-        self.snowroams.error(self._on_error)
-
     snowroams = app_commands.Group(
         name="snowroams",
         description="Set up and run Snowroams events",
         guild_only=True,
     )
 
-    @snowroams.command(name="setup", description="Configure the 12 spawns and resource nodes")
+    def __init__(self, bot: commands.Bot):
+        self.bot = bot
+        self._timers: dict[str, asyncio.Task] = {}
+
+    async def cog_load(self) -> None:
+        register_console_listener(_handle_console_message)
+
+    async def _get_server(self, interaction: discord.Interaction, name: str):
+        guild_data = await get_guild_data(str(interaction.guild_id), True, False) or {}
+        server = next(
+            (s for s in guild_data.get("servers", [])
+             if s.get("serverName") == name),
+            None,
+        )
+        if server:
+            server["guildId"] = str(interaction.guild_id)
+        return guild_data, server
+
+    @staticmethod
+    def _is_admin(interaction: discord.Interaction, server_data: dict) -> bool:
+        role_ids = {
+            str(value)
+            for key, value in (server_data.get("roles") or {}).items()
+            if key in ("adminRole", "modsRole", "ownerRole", "consoleAccessRole") and value
+        }
+        return (
+            interaction.user.guild_permissions.administrator
+            or any(str(role.id) in role_ids for role in interaction.user.roles)
+        )
+
+    async def _send_error(self, interaction: discord.Interaction, text: str) -> None:
+        embed = discord.Embed(title="Snowroams", description=text, color=0xFF4444)
+        if interaction.response.is_done():
+            await interaction.edit_original_response(embed=embed)
+        else:
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @snowroams.command(name="setup", description="Configure 12 gate spawns and the resource-node area")
     @app_commands.describe(
-        server="Server to configure",
-        announcement_channel="Channel for event announcements",
-        node_type="Resource node to spawn",
-        node_amount="Number of nodes to spawn",
-        participant_role="Optional participant role removed when the event ends",
-        ping_role="Optional role pinged when the event starts",
+        server="Game server to configure",
+        announcement_channel="Where event start and results are posted",
+        ping_role="Optional role to ping when the event starts",
     )
-    @app_commands.choices(node_type=[
-        app_commands.Choice(name="Metal Node", value="metal-ore"),
-        app_commands.Choice(name="Sulfur Node", value="sulfur-ore"),
-    ])
     @app_commands.autocomplete(server=_server_autocomplete)
-    async def cmd_setup(
+    async def setup_event(
         self,
         interaction: discord.Interaction,
         server: str,
         announcement_channel: discord.TextChannel,
-        node_type: app_commands.Choice[str],
-        node_amount: app_commands.Range[int, 1, 50] = 5,
-        participant_role: Optional[discord.Role] = None,
         ping_role: Optional[discord.Role] = None,
-    ):
-        await interaction.response.defer(ephemeral=False)
-        result = await _validate_server_and_rcon(interaction, server)
-        if result:
-            await _setup_event(
-                interaction, result["server"], announcement_channel,
-                node_type.value, node_amount, participant_role, ping_role,
-            )
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        guild_data, server_data = await self._get_server(interaction, server)
+        if not server_data:
+            await self._send_error(interaction, "Game server not found.")
+            return
+        if not self._is_admin(interaction, server_data):
+            await self._send_error(interaction, "You need a configured staff role or Discord Administrator.")
+            return
+        event_data = _event_for(server_data) or {}
+        if event_data.get("active"):
+            await self._send_error(interaction, "Stop the active event before changing its setup.")
+            return
+        event_data.setdefault("setupData", {})
+        event_data["setupData"].update({
+            "announcementChannelId": str(announcement_channel.id),
+            "pingRoleId": str(ping_role.id) if ping_role else None,
+        })
+        points = event_data.setdefault("spawnPoints", [None] * SPAWN_COUNT)
+        if len(points) < SPAWN_COUNT:
+            points.extend([None] * (SPAWN_COUNT - len(points)))
+        elif len(points) > SPAWN_COUNT:
+            del points[SPAWN_COUNT:]
+        event_data.update({"eventKey": EVENT_KEY, "active": False})
+        if not await _save_event(str(interaction.guild_id), str(server_data["serverId"]), event_data):
+            await self._send_error(interaction, "Could not save event setup to the bot database.")
+            return
+        view = SnowroamsSetupView(
+            self.bot, server_data, str(interaction.guild_id), int(interaction.user.id)
+        )
+        view.message = await interaction.followup.send(
+            embed=view._setup_embed(
+                sum(bool(point) for point in points),
+                bool((event_data.get("setupData") or {}).get("nodeCenter")),
+            ),
+            view=view,
+            ephemeral=True,
+            wait=True,
+        )
 
-    @snowroams.command(name="start", description="Start a single-round Snowroams event")
+    @snowroams.command(name="start", description="Start a one-round Snowroams event immediately")
     @app_commands.describe(
-        server="Server to start the event on",
-        duration_minutes="Live event duration (1–480 minutes)",
-        kit="Kit given to each participant",
-        kit_limit="Maximum kit grants per player, including the first",
+        server="Game server to run the event on",
+        duration_minutes="How long the event runs (1–480 minutes)",
+        kit="Kit given at each event join/rejoin",
+        max_kit_uses="Maximum kit grants per player, including the first join",
+        node_type="Optional resource node type to spawn",
+        node_amount="Number of nodes to spawn (0–100)",
     )
+    @app_commands.choices(node_type=[
+        app_commands.Choice(name="No nodes", value="none"),
+        app_commands.Choice(name="Metal Node", value="metal"),
+        app_commands.Choice(name="Sulfur Node", value="sulfur"),
+    ])
     @app_commands.autocomplete(server=_server_autocomplete)
-    async def cmd_start(
+    async def start_event(
         self,
         interaction: discord.Interaction,
         server: str,
-        duration_minutes: app_commands.Range[int, 1, MAX_DURATION_MINUTES] = DEFAULT_DURATION_MINUTES,
-        kit: str = "KOTH",
-        kit_limit: app_commands.Range[int, 1, 20] = 3,
-    ):
+        duration_minutes: app_commands.Range[int, 1, 480] = 60,
+        kit: str = "SNOWROAMS",
+        max_kit_uses: app_commands.Range[int, 1, 20] = 3,
+        node_type: str = "none",
+        node_amount: app_commands.Range[int, 0, MAX_NODE_COUNT] = 0,
+    ) -> None:
         await interaction.response.defer(ephemeral=True)
-        result = await _validate_server_and_rcon(interaction, server)
-        if result:
-            await _start_event(interaction, result["server"], duration_minutes, kit, kit_limit)
+        guild_id = str(interaction.guild_id)
+        guild_data, server_data = await self._get_server(interaction, server)
+        if not server_data:
+            await self._send_error(interaction, "Game server not found.")
+            return
+        if not self._is_admin(interaction, server_data):
+            await self._send_error(interaction, "You need a configured staff role or Discord Administrator.")
+            return
+        safe_kit = re.sub(r"[^A-Za-z0-9 _.-]", "", str(kit)).strip()[:40]
+        if not safe_kit:
+            await self._send_error(interaction, "Kit name must contain letters or numbers.")
+            return
+        if node_type not in {"none", "metal", "sulfur"}:
+            await self._send_error(interaction, "Choose No nodes, Metal Node, or Sulfur Node.")
+            return
+        async with _lock_for(guild_id, str(server_data.get("serverId", ""))):
+            fresh = await get_guild_data(guild_id, True, False) or {}
+            server_data = next(
+                (s for s in fresh.get("servers", [])
+                 if str(s.get("serverId")) == str(server_data.get("serverId"))),
+                None,
+            )
+            event_data = _event_for(server_data or {}) or {}
+            points = event_data.get("spawnPoints") or []
+            if len(points) != SPAWN_COUNT or any(not p or not p.get("coordinates") for p in points):
+                await self._send_error(
+                    interaction,
+                    f"Setup needs all {SPAWN_COUNT} gate/spawn positions. Run `/snowroams setup` first.",
+                )
+                return
+            if event_data.get("active"):
+                await self._send_error(interaction, "A Snowroams event is already active.")
+                return
+            if node_amount and node_type == "none":
+                await self._send_error(interaction, "Choose Metal Node or Sulfur Node when node amount is above zero.")
+                return
+            node_center = (event_data.get("setupData") or {}).get("nodeCenter")
+            if node_amount and not node_center:
+                await self._send_error(
+                    interaction,
+                    "Set a Node Center in the setup panel before spawning resource nodes.",
+                )
+                return
+            try:
+                spawn_coordinates = [
+                    _safe_coordinates(point["coordinates"]) for point in points
+                ]
+                safe_node_center = _safe_coordinates(node_center) if node_amount and node_center else None
+            except (KeyError, TypeError, ValueError) as exc:
+                await self._send_error(interaction, f"Setup contains invalid coordinates: {exc}")
+                return
+            verify = await KothRconHelper.verify_connection(server_data)
+            if not verify.get("connected"):
+                await self._send_error(
+                    interaction,
+                    f"RCON is not reachable: {verify.get('error') or 'connection failed'}",
+                )
+                return
 
-    @snowroams.command(name="join", description="Join Snowroams or rejoin after respawning")
-    @app_commands.describe(server="Server the event is on")
-    @app_commands.autocomplete(server=_server_autocomplete)
-    async def cmd_join(self, interaction: discord.Interaction, server: str):
-        await interaction.response.defer(ephemeral=False)
-        result = await _validate_server_and_rcon(interaction, server, verify_rcon=False)
-        if result:
-            await _join_event(interaction, result["server"])
+            zone_names = self._zone_names(guild_id, str(server_data["serverId"]))
+            created_zones: list[str] = []
+            for index, coords in enumerate(spawn_coordinates):
+                name = zone_names[index]
+                # Replace only this cog's deterministic zone, then create it
+                # protected from PvP/building and set the visible green color.
+                await KothRconHelper.send_command(server_data, f'zones.deletecustomzone "{name}"', 1)
+                created_zones.append(name)
+                command = (
+                    f'zones.createcustomzone "{name}" '
+                    f'{float(coords["x"]):.2f},{float(coords["y"]):.2f},{float(coords["z"]):.2f} '
+                    f'360 sphere {ZONE_RADIUS} 0 0 0 0 0'
+                )
+                result = await KothRconHelper.send_command(server_data, command, 1)
+                if not result.get("success"):
+                    await self._delete_zones(server_data, created_zones)
+                    await self._send_error(interaction, f"Could not create protected gate zone {index + 1}.")
+                    return
+                color_result = await KothRconHelper.send_command(
+                    server_data, f'zones.editcustomzone "{name}" color "(0,255,0)"', 1
+                )
+                if not color_result.get("success"):
+                    await self._delete_zones(server_data, created_zones)
+                    await self._send_error(interaction, f"Could not set gate zone {index + 1} to green.")
+                    return
 
-    @snowroams.command(name="view", description="View Snowroams setup and status")
-    @app_commands.describe(server="Server to view")
+            node_shortname = {"metal": "metal-ore", "sulfur": "sulfur-ore"}.get(node_type)
+            spawned_nodes = 0
+            node_errors = 0
+            if node_amount and node_shortname and safe_node_center:
+                spawn_points = spawn_coordinates
+                placed_positions: list[tuple[float, float, float]] = []
+                for index in range(int(node_amount)):
+                    # Keep nodes outside the radius-4 no-PvP spawn bubbles and
+                    # avoid stacking several resource entities at one point.
+                    center = safe_node_center
+                    position = None
+                    for attempt in range(48):
+                        angle = (index * 2.399963229728653) + attempt * 0.65
+                        radius = 8.0 + 1.5 * (index // 12) + 0.5 * attempt
+                        candidate = (
+                            center["x"] + math.cos(angle) * radius,
+                            center["y"],
+                            center["z"] + math.sin(angle) * radius,
+                        )
+                        if any(
+                            math.hypot(candidate[0] - gate["x"], candidate[2] - gate["z"]) < ZONE_RADIUS + 1
+                            for gate in spawn_points
+                        ):
+                            continue
+                        if any(
+                            math.hypot(candidate[0] - prior[0], candidate[2] - prior[2]) < 4.5
+                            for prior in placed_positions
+                        ):
+                            continue
+                        position = candidate
+                        break
+                    if position is None:
+                        node_errors += 1
+                        continue
+                    x, y, z = position
+                    result = await KothRconHelper.send_command(
+                        server_data,
+                        f"entity.spawn {node_shortname} {x:.2f},{y:.2f},{z:.2f}",
+                        1,
+                    )
+                    if result.get("success"):
+                        spawned_nodes += 1
+                        placed_positions.append(position)
+                    else:
+                        node_errors += 1
+
+            now = int(time.time())
+            event_data.update({
+                "eventKey": EVENT_KEY,
+                "active": True,
+                "countdownActive": False,
+                "startedAt": now,
+                "endsAt": now + int(duration_minutes) * 60,
+                "durationMinutes": int(duration_minutes),
+                "startedBy": str(interaction.user.id),
+                "kit": safe_kit,
+                "maxKitUses": int(max_kit_uses),
+                "nodeType": node_type,
+                "nodeAmount": int(node_amount),
+                "nodesSpawned": spawned_nodes,
+                "participants": [],
+                "zoneNames": zone_names,
+                "winMessageSent": False,
+            })
+            if not await _save_event(guild_id, str(server_data["serverId"]), event_data):
+                await self._delete_zones(server_data, created_zones)
+                await self._send_error(interaction, "The event could not be saved; protected zones were removed.")
+                return
+
+            self._start_timer(guild_id, str(server_data["serverId"]), int(event_data["endsAt"]))
+            node_label = {"metal": "Metal", "sulfur": "Sulfur"}.get(node_type, "None")
+            rcon_notice = (
+                f'<color=#00FFFF><b>[SNOWROAMS]</b> Event started! '
+                f'Join through Discord. Duration: {duration_minutes} minutes.</color>'
+            )
+            try:
+                await KothRconHelper.announce(server_data, rcon_notice)
+            except Exception as exc:
+                print(f"[Snowroams] In-game start announcement failed: {exc}")
+            channel_id = (event_data.get("setupData") or {}).get("announcementChannelId")
+            channel = interaction.guild.get_channel(int(channel_id)) if channel_id else None
+            if channel:
+                ping_role_id = (event_data.get("setupData") or {}).get("pingRoleId")
+                embed = discord.Embed(
+                    title="❄️ Snowroams is live",
+                    description=(
+                        "The event started immediately. Join or rejoin with `/snowroams join`.\n"
+                        f"It ends in **{duration_minutes} minutes**; the clan with the most "
+                        "player kills wins."
+                    ),
+                    color=BRAND_CYAN,
+                    timestamp=datetime.now(timezone.utc),
+                )
+                embed.add_field(name="Kit", value=discord.utils.escape_markdown(str(kit)), inline=True)
+                embed.add_field(name="Kit grants per player", value=str(max_kit_uses), inline=True)
+                embed.add_field(name="Resources", value=f"{node_amount} × {node_label}", inline=True)
+                content = f"<@&{ping_role_id}>" if ping_role_id else None
+                try:
+                    await channel.send(content=content, embed=embed)
+                except discord.HTTPException as exc:
+                    print(f"[Snowroams] Discord start announcement failed: {exc}")
+
+            note = f"Snowroams started for {duration_minutes} minutes."
+            if node_errors:
+                note += f" {spawned_nodes}/{node_amount} node commands were accepted."
+            await interaction.edit_original_response(
+                embed=discord.Embed(description=note, color=BRAND_CYAN)
+            )
+
+    @snowroams.command(name="join", description="Join or rejoin the active Snowroams event")
+    @app_commands.describe(server="Game server with the active event")
     @app_commands.autocomplete(server=_server_autocomplete)
-    async def cmd_view(self, interaction: discord.Interaction, server: str):
+    async def join_event(self, interaction: discord.Interaction, server: str) -> None:
         await interaction.response.defer(ephemeral=True)
-        result = await _validate_server_and_rcon(interaction, server, verify_rcon=False)
-        if not result:
+        guild_id = str(interaction.guild_id)
+        guild_data, server_data = await self._get_server(interaction, server)
+        if not server_data:
+            await self._send_error(interaction, "Game server not found.")
             return
-        event = result["server"].get("snowroamsEvents", {}).get(EVENT_KEY)
-        if not event:
-            await interaction.edit_original_response(embed=discord.Embed(description="No Snowroams setup exists.", color=0xFF0000))
+        server_id = str(server_data.get("serverId", ""))
+        async with _lock_for(guild_id, server_id):
+            fresh = await get_guild_data(guild_id, True, False) or {}
+            server_data = next(
+                (s for s in fresh.get("servers", [])
+                 if str(s.get("serverId")) == server_id),
+                None,
+            )
+            event_data = _event_for(server_data or {}) or {}
+            if not event_data.get("active") or int(event_data.get("endsAt", 0)) <= int(time.time()):
+                await self._send_error(interaction, "There is no active Snowroams event to join.")
+                return
+
+            gamertag = await _db_get_gamertag(
+                int(interaction.guild_id), int(interaction.user.id), server_id
+            )
+            clan = await _db_get_user_clan(
+                int(interaction.guild_id), int(interaction.user.id), server_id
+            )
+            if not gamertag or not clan:
+                await self._send_error(interaction, "Link your in-game name and join a clan before entering.")
+                return
+            safe_name = _safe_game_text(gamertag)
+            if not safe_name:
+                await self._send_error(interaction, "Your linked in-game name is invalid.")
+                return
+
+            participants = event_data.setdefault("participants", [])
+            participant = next(
+                (p for p in participants
+                 if str(p.get("discordId")) == str(interaction.user.id)
+                 or _same_player(safe_name, p.get("gamertag", ""))),
+                None,
+            )
+            if participant and not participant.get("isDead"):
+                await self._send_error(interaction, "You are already alive in this event.")
+                return
+            spawn_index = (
+                int(participant.get("joinCount", 0)) if participant else len(participants)
+            ) % SPAWN_COUNT
+            coords = (event_data["spawnPoints"][spawn_index] or {})["coordinates"]
+            teleport = await KothRconHelper.teleport_player(server_data, safe_name, coords)
+            if not teleport.get("success"):
+                await self._send_error(
+                    interaction,
+                    f"Teleport failed. Make sure you are online on the server.\n{teleport.get('error', '')}",
+                )
+                return
+
+            kit_limit = int(event_data.get("maxKitUses", 3))
+            kit_count = int(participant.get("kitCount", 0)) if participant else 0
+            kit_given = False
+            kit_error = None
+            if kit_count < kit_limit:
+                kit_result = await KothRconHelper.give_kit(
+                    server_data, safe_name, str(event_data.get("kit", "SNOWROAMS"))
+                )
+                kit_given = bool(kit_result.get("success"))
+                if kit_given:
+                    kit_count += 1
+                else:
+                    kit_error = kit_result.get("error") or "kit command failed"
+
+            now = int(time.time())
+            if participant:
+                participant.update({
+                    "gamertag": safe_name,
+                    "clan": str(clan),
+                    "isDead": False,
+                    "assignedSpawn": spawn_index,
+                    "lastJoinedAt": now,
+                    "joinCount": int(participant.get("joinCount", 0)) + 1,
+                    "kitCount": kit_count,
+                })
+            else:
+                participant = {
+                    "discordId": str(interaction.user.id),
+                    "gamertag": safe_name,
+                    "clan": str(clan),
+                    "kills": 0,
+                    "deaths": 0,
+                    "isDead": False,
+                    "assignedSpawn": spawn_index,
+                    "joinedAt": now,
+                    "lastJoinedAt": now,
+                    "joinCount": 1,
+                    "kitCount": kit_count,
+                }
+                participants.append(participant)
+            event_data["participants"] = participants
+            if not await _save_event(guild_id, server_id, event_data):
+                await self._send_error(interaction, "You were teleported, but your event registration could not be saved.")
+                return
+
+            detail = (
+                f"Teleported to gate **{spawn_index + 1}**. "
+                f"{'Kit granted' if kit_given else ('Kit limit reached; no kit was granted' if kit_count >= kit_limit else 'Kit was not granted')}. "
+                f"Kit grants: **{kit_count}/{kit_limit}**."
+            )
+            if kit_error:
+                detail += f"\nKit error: `{kit_error}`"
+            await interaction.edit_original_response(
+                embed=discord.Embed(
+                    title="❄️ Snowroams joined",
+                    description=detail,
+                    color=BRAND_CYAN,
+                )
+            )
+
+    @snowroams.command(name="view", description="View Snowroams status and team kills")
+    @app_commands.describe(server="Game server to view")
+    @app_commands.autocomplete(server=_server_autocomplete)
+    async def view_event(self, interaction: discord.Interaction, server: str) -> None:
+        await interaction.response.defer(ephemeral=True)
+        _, server_data = await self._get_server(interaction, server)
+        if not server_data:
+            await self._send_error(interaction, "Game server not found.")
             return
-        setup = event.get("setupData", {})
-        node = "Metal Node" if setup.get("nodeType") == "metal-ore" else "Sulfur Node"
-        status = "Countdown" if event.get("countdownActive") else ("Live" if event.get("active") else "Inactive")
-        embed = discord.Embed(title=f"❄️ Snowroams — {server}", color=0x00FFFF)
-        embed.add_field(name="Status", value=status, inline=True)
-        embed.add_field(name="Format", value="One round • no gates", inline=True)
-        embed.add_field(name="Duration", value=f"{event.get('durationMinutes', '—')} minutes", inline=True)
-        embed.add_field(name="Player spawns", value=f"{sum(bool(p) for p in event.get('spawnPoints', []))}/{SPAWN_COUNT}", inline=True)
-        embed.add_field(name="Safe zones", value="Green spheres • size 4 • no building/PvP", inline=True)
-        embed.add_field(name="Nodes", value=f"{node} × {setup.get('nodeAmount', 0)}", inline=True)
-        embed.add_field(name="Kit", value=f"{event.get('kit', '—')} • {event.get('kitLimit', '—')} grants", inline=True)
-        embed.add_field(name="Participants", value=str(len(event.get("participants", []))), inline=True)
-        if event.get("countdownActive"):
-            embed.add_field(name="Countdown", value=f"{format_time(max(0, int(event.get('countdownEndsAt', 0)) - int(time.time())))} remaining", inline=True)
-        elif event.get("eventEndsAt"):
-            embed.add_field(name="Time remaining", value=format_time(max(0, int(event["eventEndsAt"]) - int(time.time()))), inline=True)
+        if not self._is_admin(interaction, server_data):
+            await self._send_error(interaction, "You need a configured staff role or Discord Administrator.")
+            return
+        event_data = _event_for(server_data) or {}
+        participants = event_data.get("participants") or []
+        scores: dict[str, int] = {}
+        for participant in participants:
+            clan = str(participant.get("clan") or "Unknown")
+            scores[clan] = scores.get(clan, 0) + int(participant.get("kills", 0))
+        score_text = "\n".join(
+            f"**{clan}** — {kills} kills"
+            for clan, kills in sorted(scores.items(), key=lambda item: (-item[1], item[0].casefold()))
+        ) or "No teams have joined yet."
+        ends_at = int(event_data.get("endsAt", 0) or 0)
+        status = "Active" if event_data.get("active") else "Inactive"
+        embed = discord.Embed(
+            title=f"❄️ Snowroams — {status}",
+            description=score_text,
+            color=BRAND_CYAN if event_data.get("active") else 0x808080,
+        )
+        if event_data.get("active") and ends_at:
+            embed.add_field(name="Ends", value=f"<t:{ends_at}:R>", inline=True)
+        embed.add_field(name="Players", value=str(len(participants)), inline=True)
         await interaction.edit_original_response(embed=embed)
 
-    @snowroams.command(name="stop", description="Stop the active Snowroams event")
-    @app_commands.describe(server="Server the event is on")
+    @snowroams.command(name="stop", description="Stop Snowroams now and publish the kill standings")
+    @app_commands.describe(server="Game server with the active event")
     @app_commands.autocomplete(server=_server_autocomplete)
-    async def cmd_stop(self, interaction: discord.Interaction, server: str):
+    async def stop_event(self, interaction: discord.Interaction, server: str) -> None:
         await interaction.response.defer(ephemeral=True)
-        result = await _validate_server_and_rcon(interaction, server)
-        if not result:
+        _, server_data = await self._get_server(interaction, server)
+        if not server_data:
+            await self._send_error(interaction, "Game server not found.")
             return
-        server_data = result["server"]
-        event = server_data.get("snowroamsEvents", {}).get(EVENT_KEY)
-        if not _has_permission(interaction, server_data):
-            await interaction.edit_original_response(embed=discord.Embed(description="You don't have permission to stop Snowroams.", color=0xFF0000))
+        if not self._is_admin(interaction, server_data):
+            await self._send_error(interaction, "You need a configured staff role or Discord Administrator.")
             return
-        if not event or not event.get("active"):
-            await interaction.edit_original_response(embed=discord.Embed(description="Snowroams is not active.", color=0xFF0000))
-            return
-        await _end_event(interaction.guild, server_data, event, "The Snowroams event was stopped by an admin.")
-        state_manager.remove_monitor(_monitor_id(str(interaction.guild_id), str(server_data.get("serverId", ""))))
-        await interaction.edit_original_response(embed=discord.Embed(title="❄️ Snowroams Stopped", description="Participants and temporary zones were cleared.", color=0x00FF00))
-
-    @snowroams.command(name="remove", description="Remove the saved Snowroams setup")
-    @app_commands.describe(server="Server to remove the event from")
-    @app_commands.autocomplete(server=_server_autocomplete)
-    async def cmd_remove(self, interaction: discord.Interaction, server: str):
-        await interaction.response.defer(ephemeral=True)
-        result = await _validate_server_and_rcon(interaction, server, verify_rcon=False)
-        if not result:
-            return
-        server_data = result["server"]
-        event = server_data.get("snowroamsEvents", {}).get(EVENT_KEY)
-        if not _has_permission(interaction, server_data):
-            await interaction.edit_original_response(embed=discord.Embed(description="You don't have permission to remove Snowroams.", color=0xFF0000))
-            return
-        if not event:
-            await interaction.edit_original_response(embed=discord.Embed(description="No Snowroams setup exists.", color=0xFF0000))
-            return
-        if event.get("active"):
-            await interaction.edit_original_response(embed=discord.Embed(description="Stop the active event before removing its setup.", color=0xFF0000))
-            return
-        await _delete_safe_zones(server_data, event)
-        data = await get_guild_data(str(interaction.guild_id), True, False) or {"servers": []}
-        index = next(
-            (i for i, item in enumerate(data.get("servers", []))
-             if str(item.get("serverId")) == str(server_data.get("serverId"))),
-            -1,
+        await self._finish_event(
+            str(interaction.guild_id), str(server_data["serverId"]), server_data,
+            reason="stopped by staff",
         )
-        if index < 0:
-            await interaction.edit_original_response(embed=discord.Embed(description="Server not found.", color=0xFF0000))
-            return
-        data["servers"][index].setdefault("snowroamsEvents", {}).pop(EVENT_KEY, None)
-        await set_guild_data(str(interaction.guild_id), data, False)
-        await interaction.edit_original_response(embed=discord.Embed(title="❄️ Snowroams Removed", description="Saved setup removed.", color=0x00FF00))
+        await interaction.edit_original_response(
+            embed=discord.Embed(description="Snowroams ended; its protected zones were removed.", color=BRAND_CYAN)
+        )
 
-    async def _on_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
-        logger.error(f"[Snowroams Command Error] {error}")
-        logger.error(traceback.format_exc())
+    @snowroams.command(name="remove", description="Remove inactive Snowroams setup from this server")
+    @app_commands.describe(server="Game server to remove setup from")
+    @app_commands.autocomplete(server=_server_autocomplete)
+    async def remove_event(self, interaction: discord.Interaction, server: str) -> None:
+        await interaction.response.defer(ephemeral=True)
+        guild_id = str(interaction.guild_id)
+        _, server_data = await self._get_server(interaction, server)
+        if not server_data:
+            await self._send_error(interaction, "Game server not found.")
+            return
+        if not self._is_admin(interaction, server_data):
+            await self._send_error(interaction, "You need a configured staff role or Discord Administrator.")
+            return
+        event_data = _event_for(server_data) or {}
+        if event_data.get("active"):
+            await self._send_error(interaction, "Stop the event before removing its setup.")
+            return
+        fresh = await get_guild_data(guild_id, True, False) or {}
+        server = next(
+            (s for s in fresh.get("servers", [])
+             if str(s.get("serverId")) == str(server_data.get("serverId"))),
+            None,
+        )
+        if server:
+            server.setdefault("snowroamsEvents", {}).pop(EVENT_KEY, None)
+            await set_guild_data(guild_id, fresh, False)
+        await interaction.edit_original_response(
+            embed=discord.Embed(description="Snowroams setup removed.", color=BRAND_CYAN)
+        )
+
+    @staticmethod
+    def _zone_names(guild_id: str, server_id: str) -> list[str]:
+        safe_server = re.sub(r"[^A-Za-z0-9]", "", str(server_id))[-8:] or "server"
+        prefix = f"SR{str(guild_id)[-6:]}{safe_server}"
+        return [f"{prefix}G{i + 1:02d}" for i in range(SPAWN_COUNT)]
+
+    @staticmethod
+    async def _delete_zones(server_data: dict, names: list[str]) -> None:
+        for name in names:
+            try:
+                await KothRconHelper.send_command(
+                    server_data, f'zones.deletecustomzone "{name}"', 1
+                )
+            except Exception:
+                pass
+
+    def _start_timer(self, guild_id: str, server_id: str, ends_at: int) -> None:
+        key = f"{guild_id}:{server_id}"
+        old_task = self._timers.get(key)
+        if old_task and not old_task.done():
+            old_task.cancel()
+        self._timers[key] = asyncio.create_task(
+            self._timer_loop(guild_id, server_id, ends_at),
+            name=f"snowroams-timer-{key}",
+        )
+
+    async def _timer_loop(self, guild_id: str, server_id: str, ends_at: int) -> None:
+        key = f"{guild_id}:{server_id}"
         try:
-            embed = discord.Embed(description=f"An unexpected Snowroams error occurred: {error}", color=0xFF0000)
-            if interaction.response.is_done():
-                await interaction.edit_original_response(embed=embed)
+            while True:
+                remaining = int(ends_at) - int(time.time())
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(30, remaining))
+            fresh = await get_guild_data(guild_id, True, False) or {}
+            server_data = next(
+                (s for s in fresh.get("servers", [])
+                 if str(s.get("serverId")) == str(server_id)),
+                None,
+            )
+            if server_data:
+                await self._finish_event(guild_id, server_id, server_data, reason="time limit reached")
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if self._timers.get(key) is asyncio.current_task():
+                self._timers.pop(key, None)
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        # Resume active event clocks after a bot restart.
+        for guild in self.bot.guilds:
+            try:
+                guild_data = await get_guild_data(str(guild.id), True, False) or {}
+                for server in guild_data.get("servers", []):
+                    event_data = _event_for(server)
+                    if event_data and event_data.get("active") and event_data.get("endsAt"):
+                        self._start_timer(
+                            str(guild.id),
+                            str(server.get("serverId", "")),
+                            int(event_data["endsAt"]),
+                        )
+            except Exception as exc:
+                print(f"[Snowroams] Could not resume a timer for guild {guild.id}: {exc}")
+
+    async def _finish_event(
+        self,
+        guild_id: str,
+        server_id: str,
+        server_data: dict,
+        reason: str,
+    ) -> None:
+        async with _lock_for(guild_id, server_id):
+            fresh = await get_guild_data(guild_id, True, False) or {}
+            server_index = next(
+                (i for i, s in enumerate(fresh.get("servers", []))
+                 if str(s.get("serverId")) == str(server_id)),
+                -1,
+            )
+            if server_index < 0:
+                return
+            server_data = fresh["servers"][server_index]
+            event_data = _event_for(server_data)
+            if not event_data or not event_data.get("active"):
+                return
+
+            participants = event_data.get("participants") or []
+            scores: dict[str, int] = {}
+            for participant in participants:
+                clan = str(participant.get("clan") or "").strip()
+                if clan:
+                    scores[clan] = scores.get(clan, 0) + int(participant.get("kills", 0))
+            best_score = max(scores.values(), default=0)
+            leaders = [clan for clan, kills in scores.items() if kills == best_score]
+            winner = leaders[0] if len(leaders) == 1 else None
+            clans = sorted(scores, key=str.casefold)
+
+            try:
+                await _record_leaderboard(guild_id, server_id, clans, winner)
+            except Exception as exc:
+                print(f"[Snowroams] Leaderboard write failed: {exc}")
+            await self._delete_zones(server_data, event_data.get("zoneNames") or [])
+
+            result_lines = [
+                f"**{clan}** — {scores[clan]} player kills"
+                for clan in sorted(scores, key=lambda name: (-scores[name], name.casefold()))
+            ]
+            if winner:
+                headline = f"🏆 **{winner} wins with {best_score} kills.**"
+            elif leaders:
+                headline = f"🤝 Tie: **{'**, **'.join(leaders)}** each had {best_score} kills."
             else:
-                await interaction.response.send_message(embed=embed, ephemeral=True)
-        except Exception:
-            pass
+                headline = "No team joined, so there is no winner."
+            result_embed = discord.Embed(
+                title="❄️ Snowroams ended",
+                description=f"{headline}\n\n" + ("\n".join(result_lines) or "No team scores were recorded."),
+                color=BRAND_CYAN,
+                timestamp=datetime.now(timezone.utc),
+            )
+            result_embed.set_footer(text=f"Event {reason}; no players were teleported home.")
+            channel_id = (event_data.get("setupData") or {}).get("announcementChannelId")
+            guild = self.bot.get_guild(int(guild_id))
+            channel = guild.get_channel(int(channel_id)) if guild and channel_id else None
+            if channel:
+                try:
+                    await channel.send(embed=result_embed)
+                except discord.HTTPException:
+                    pass
+            if not event_data.get("winMessageSent"):
+                safe_winner = winner or "No winner (tie or no teams)"
+                safe_winner = _safe_game_text(safe_winner, 48)
+                try:
+                    await KothRconHelper.announce(
+                        server_data,
+                        f'<color=#00FFFF><b>[SNOWROAMS]</b> Event ended. '
+                        f'Winner: {safe_winner}. {reason}.</color>',
+                    )
+                except Exception as exc:
+                    print(f"[Snowroams] In-game end announcement failed: {exc}")
+
+            event_data.update({
+                "active": False,
+                "countdownActive": False,
+                "stoppedAt": int(time.time()),
+                "stopReason": reason,
+                "winner": winner,
+                "finalScores": scores,
+                "lastResults": {
+                    "winner": winner,
+                    "scores": scores,
+                    "endedAt": int(time.time()),
+                    "reason": reason,
+                },
+                "participants": [],
+                "zoneNames": [],
+                "winMessageSent": True,
+            })
+            server_data.setdefault("snowroamsEvents", {})[EVENT_KEY] = event_data
+            fresh["servers"][server_index] = server_data
+            await set_guild_data(guild_id, fresh, False)
+
+            key = f"{guild_id}:{server_id}"
+            task = self._timers.get(key)
+            if task and task is not asyncio.current_task() and not task.done():
+                task.cancel()
+                self._timers.pop(key, None)
 
 
 async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(SnowroamsCog(bot))
-    logger.log("[Snowroams] Cog loaded successfully")

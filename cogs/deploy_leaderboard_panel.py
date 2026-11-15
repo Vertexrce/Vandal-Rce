@@ -31,6 +31,7 @@ EVENT_TYPES = [
     ("KOTH",           "koth",     ""),
     ("Nuketown (Bo3)", "nuketown", ""),
     ("Maze",     "maze",     ""),
+    ("Snowroams", "snowroams", ""),
 ]
 
 EVENT_TYPE_CHOICES = [
@@ -137,7 +138,7 @@ def _hub_embed(guild_icon: Optional[str], with_gif: bool = True) -> discord.Embe
         title="🎉 Event Leaderboard Hub",
         description=(
             "Click the button below to view all event leaderboard standings.\n\n"
-            "Shows **KOTH**, **Nuketown (Bo3)**, and **Maze** standings."
+            "Shows **KOTH**, **Nuketown (Bo3)**, **Maze**, and **Snowroams** standings."
         ),
         color=BRAND,
     )
