@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import inspect
 import logging
 import re
 from datetime import datetime, timezone
@@ -481,13 +482,20 @@ async def _logs_server_listener(
             if stop_event.is_set():
                 return
             try:
+                connect_options = {
+                    "open_timeout": 10,
+                    "close_timeout": 4,
+                    "ping_interval": None,
+                }
+                # Avoid automatic HTTP proxy routing for raw game-server
+                # WebSockets on websockets 15+.
+                try:
+                    if "proxy" in inspect.signature(websockets.connect).parameters:
+                        connect_options["proxy"] = None
+                except (TypeError, ValueError):
+                    pass
                 ws = await asyncio.wait_for(
-                    websockets.connect(
-                        url,
-                        open_timeout=10,
-                        close_timeout=4,
-                        ping_interval=None,
-                    ),
+                    websockets.connect(url, **connect_options),
                     timeout=12,
                 )
             except Exception as exc:

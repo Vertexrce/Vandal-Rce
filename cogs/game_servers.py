@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import inspect
 import random
 import string
 import time
@@ -150,10 +151,19 @@ async def _test_rcon(host: str, port: int, password: str, timeout: float = 15.0)
     for url in _rcon_url_candidates(host, port, password):
         try:
             async with asyncio.timeout(timeout):
-                async with _ws.connect(
-                    url, open_timeout=min(6.0, timeout), close_timeout=1.0,
-                    ping_interval=None,
-                ) as ws:
+                connect_options = {
+                    "open_timeout": min(6.0, timeout),
+                    "close_timeout": 1.0,
+                    "ping_interval": None,
+                }
+                # websockets 15+ may route ws:// through environment proxies;
+                # those proxies can reject game-server upgrades with HTTP 501.
+                try:
+                    if "proxy" in inspect.signature(_ws.connect).parameters:
+                        connect_options["proxy"] = None
+                except (TypeError, ValueError):
+                    pass
+                async with _ws.connect(url, **connect_options) as ws:
                     identifier = random.randint(1000, 999999)
                     await ws.send(json.dumps({"Identifier": identifier, "Message": "serverinfo", "Name": "WebRcon"}))
                     try:
@@ -207,10 +217,19 @@ async def send_rcon_command(
         sent = False
         try:
             async with asyncio.timeout(timeout):
-                async with _ws.connect(
-                    url, open_timeout=min(6.0, timeout), close_timeout=1.0,
-                    ping_interval=None,
-                ) as ws:
+                connect_options = {
+                    "open_timeout": min(6.0, timeout),
+                    "close_timeout": 1.0,
+                    "ping_interval": None,
+                }
+                # websockets 15+ may route ws:// through environment proxies;
+                # those proxies can reject game-server upgrades with HTTP 501.
+                try:
+                    if "proxy" in inspect.signature(_ws.connect).parameters:
+                        connect_options["proxy"] = None
+                except (TypeError, ValueError):
+                    pass
+                async with _ws.connect(url, **connect_options) as ws:
                     identifier = random.randint(10000, 2_000_000_000)
                     await ws.send(json.dumps({"Identifier": identifier, "Message": cmd, "Name": "WebRcon"}))
                     sent = True
