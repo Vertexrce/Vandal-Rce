@@ -269,7 +269,7 @@ class NuketownStateManager:
         lower_message = raw_message.lower()
         is_respawn = any(
             phrase in lower_message
-            for phrase in ('has entered the game', 'joined the game', 'connected')
+            for phrase in ('has entered the game', 'joined the game', 'connected', 'respawned', 'has spawned', ' spawned')
         )
         if not is_respawn:
             return False
@@ -556,7 +556,27 @@ class NuketownRconHelper:
         x, y, z = coordinates.get('x'), coordinates.get('y'), coordinates.get('z')
         if x != x or y != y or z != z or abs(x) > 10000 or abs(z) > 10000:
             return {'success': False, 'error': 'Invalid coordinate values'}
-        return await NuketownRconHelper.send_command(server_data, f'teleportpos {x},{y},{z} "{gamertag}"', 2)
+        # Rust Console Edition's documented server command requires the
+        # global.teleportpos namespace and coordinates wrapped as (x,y,z).
+        # The previous PC-style form could receive an RCON response without
+        # actually moving the selected player.
+        command = f'global.teleportpos ({x},{y},{z}) "{gamertag}"'
+        logger.log(f"[Nuketown Join] Sending player teleport for {gamertag}: {command}")
+        result = await NuketownRconHelper.send_command(server_data, command, 2)
+        if result.get('success'):
+            response = str(result.get('result') or '').strip()
+            lowered = response.casefold()
+            if any(token in lowered for token in (
+                'player not found', 'could not find', 'cannot find',
+                'not authorized', 'permission denied', 'invalid', 'unknown command',
+            )):
+                return {
+                    'success': False,
+                    'error': response[:1000] or 'The server rejected the teleport command.',
+                    'command': command,
+                }
+        result['command'] = command
+        return result
 
     @staticmethod
     async def batch_teleport_players(server_data: dict, gamertags: list, coordinates: dict, delay_ms: int = 500) -> dict:
@@ -3347,6 +3367,7 @@ JOIN_RESPAWN_TIMEOUT_SECONDS = 90
 
 
 async def _background_nuketown_join(
+    interaction: discord.Interaction,
     guild: discord.Guild,
     server_data: dict,
     gamertag: str,
@@ -3380,11 +3401,33 @@ async def _background_nuketown_join(
     try:
         kill_result = await NuketownRconHelper.kill_player(server_data, gamertag)
         if not kill_result.get('success'):
-            logger.error(f"[Nuketown Join BG] Failed to kill {gamertag}: {kill_result.get('error')}")
+            error = kill_result.get('error') or 'The server did not accept a kill command.'
+            logger.error(f"[Nuketown Join BG] Failed to kill {gamertag}: {error}")
+            try:
+                await interaction.edit_original_response(embed=discord.Embed(
+                    title='❌ Nuketown Join Failed',
+                    description=f"Could not start your respawn sequence for **{gamertag}**.\n`{error}`",
+                    color=0xFF0000,
+                ))
+            except Exception as edit_error:
+                logger.error(f"[Nuketown Join BG] Could not update Discord status: {edit_error}")
         else:
-            # Do not teleport while the player is still alive or during the
-            # server's delayed respawn. The console listener resolves this
-            # future on the matching "has entered the game" message.
+            # The listener is registered before the kill command, so a fast
+            # respawn event cannot be missed. Tell the player what is happening
+            # rather than announcing success before teleport + kit complete.
+            try:
+                await interaction.edit_original_response(embed=discord.Embed(
+                    title='⏳ Waiting for Player to Respawn',
+                    description=(
+                        f"**{gamertag}** was sent into the respawn sequence.\n\n"
+                        "Waiting for the server to confirm the respawn. "
+                        "Once confirmed, I’ll teleport you to your assigned spawn and give your kit."
+                    ),
+                    color=0xFFFF00,
+                ))
+            except Exception as edit_error:
+                logger.error(f"[Nuketown Join BG] Could not update waiting status: {edit_error}")
+
             try:
                 respawned = await asyncio.wait_for(
                     asyncio.shield(resp_future),
@@ -3392,6 +3435,7 @@ async def _background_nuketown_join(
                 )
             except asyncio.TimeoutError:
                 respawned = False
+
             if not respawned:
                 teleport_result = {
                     'success': False,
@@ -3401,16 +3445,82 @@ async def _background_nuketown_join(
                     f"[Nuketown Join BG] Respawn was not confirmed for {gamertag} "
                     f"within {JOIN_RESPAWN_TIMEOUT_SECONDS}s; skipping teleport and kit."
                 )
+                try:
+                    await interaction.edit_original_response(embed=discord.Embed(
+                        title='❌ Respawn Not Detected',
+                        description=(
+                            f"The server did not confirm **{gamertag}** respawning within "
+                            f"{JOIN_RESPAWN_TIMEOUT_SECONDS} seconds.\n"
+                            "You have not been marked as successfully joined, and the bot did not give the kit. "
+                            "Please try again or ask an event admin to check the server logs."
+                        ),
+                        color=0xFF0000,
+                    ))
+                except Exception as edit_error:
+                    logger.error(f"[Nuketown Join BG] Could not update respawn timeout: {edit_error}")
             else:
                 logger.log(f"[Nuketown Join BG] Respawn confirmed; teleporting {gamertag} to spawn {assigned_spawn + 1}")
+                try:
+                    await interaction.edit_original_response(embed=discord.Embed(
+                        title='📍 Respawn Confirmed — Teleporting',
+                        description=f"**{gamertag}** respawned. Teleporting you to **Spawn {assigned_spawn + 1}** now...",
+                        color=0x3498DB,
+                    ))
+                except Exception as edit_error:
+                    logger.error(f"[Nuketown Join BG] Could not update teleport status: {edit_error}")
+
                 teleport_result = await NuketownRconHelper.teleport_player(server_data, gamertag, spawn_coords)
                 if not teleport_result.get('success'):
-                    logger.error(f"[Nuketown Join BG] Teleport failed for {gamertag}: {teleport_result.get('error')}")
+                    error = teleport_result.get('error') or 'The server did not confirm the teleport.'
+                    logger.error(f"[Nuketown Join BG] Teleport failed for {gamertag}: {error}")
+                    try:
+                        await interaction.edit_original_response(embed=discord.Embed(
+                            title='❌ Teleport Failed',
+                            description=(
+                                f"**{gamertag}** respawned, but the server did not confirm the teleport to "
+                                f"**Spawn {assigned_spawn + 1}**.\n`{error}`\n\n"
+                                "You have not been marked as successfully joined."
+                            ),
+                            color=0xFF0000,
+                        ))
+                    except Exception as edit_error:
+                        logger.error(f"[Nuketown Join BG] Could not update teleport failure: {edit_error}")
                 else:
                     await asyncio.sleep(0.5)
                     kit_result = await NuketownRconHelper.give_kit(server_data, gamertag, kit_name)
                     if not kit_result.get('success'):
-                        logger.error(f"[Nuketown Join BG] Kit failed for {gamertag}: {kit_result.get('error')}")
+                        error = kit_result.get('error') or 'The server did not confirm the kit command.'
+                        logger.error(f"[Nuketown Join BG] Kit failed for {gamertag}: {error}")
+                        try:
+                            await interaction.edit_original_response(embed=discord.Embed(
+                                title='⚠️ Teleported — Kit Failed',
+                                description=(
+                                    f"**{gamertag}** was teleported to **Spawn {assigned_spawn + 1}**, "
+                                    f"but kit **{kit_name}** was not confirmed.\n`{error}`\n\n"
+                                    "Please ask an event admin to give the kit."
+                                ),
+                                color=0xE67E22,
+                            ))
+                        except Exception as edit_error:
+                            logger.error(f"[Nuketown Join BG] Could not update kit failure: {edit_error}")
+                    else:
+                        # Only this branch is allowed to publish the successful
+                        # joined message: both teleport and kit were accepted.
+                        display = _event_display(_event_number_from_key(event_name))
+                        try:
+                            await interaction.edit_original_response(embed=discord.Embed(
+                                title=f'☢️ Joined {display}!',
+                                description=(
+                                    f'✅ **{gamertag}** has successfully joined!\n\n'
+                                    f'**Clan:** {clan}\n'
+                                    f'**Spawn:** {assigned_spawn + 1}\n'
+                                    f'**Kit:** {kit_name}\n\n'
+                                    'Good luck! 🔫'
+                                ),
+                                color=0x00FF00,
+                            ))
+                        except Exception as edit_error:
+                            logger.error(f"[Nuketown Join BG] Could not publish final success message: {edit_error}")
 
         if is_new_clan:
             try:
@@ -3429,7 +3539,7 @@ async def _background_nuketown_join(
             except Exception as exc:
                 logger.error(f"[Nuketown Zorp] Error on background join for {clan}: {exc}")
 
-        if teleport_result.get('success'):
+        if teleport_result.get('success') and kit_result and kit_result.get('success'):
             try:
                 server_data['guildId'] = guild_id
                 display = _event_display(_event_number_from_key(event_name))
@@ -3463,6 +3573,14 @@ async def _background_nuketown_join(
                                 None if teleport_result.get('success') else teleport_result.get('error')
                             )
                             participant['teleportedAt'] = time.time() * 1000 if teleport_result.get('success') else None
+                            participant['kitStatus'] = (
+                                'complete' if kit_result and kit_result.get('success') else
+                                ('failed' if teleport_result.get('success') else 'not_attempted')
+                            )
+                            participant['joinStatus'] = (
+                                'complete' if teleport_result.get('success') and kit_result and kit_result.get('success')
+                                else 'failed'
+                            )
                             break
                     final_server['nuketownEvents'][event_name] = final_event
                     await set_guild_data(guild_id, fresh_data, False)
@@ -3687,16 +3805,18 @@ async def _join_execute_command(interaction: discord.Interaction, guild_data: di
         _join_disp = _event_display(_event_number_from_key(event_name))
         await interaction.edit_original_response(
             embed=discord.Embed(
-                title=f"☢️ Joined {_join_disp}!",
+                title=f"⏳ Joining {_join_disp}...",
                 description=(
-                    f"✅ **{gamertag}** is registered! Server teleport and kit actions are running in the background.\n\n"
+                    f"**{gamertag}** has been registered for the join sequence.\n\n"
+                    "The bot will start the respawn, wait for the server to detect you, "
+                    "then teleport you and give your kit. This message will update when each step finishes.\n\n"
                     f"**Clan:** {clan}\n**Spawn:** {assigned_spawn + 1}\n**Kit:** {kit_name}"
                 ),
-                color=0x00FF00,
+                color=0xFFFF00,
             )
         )
         asyncio.create_task(_background_nuketown_join(
-            guild, server_data, gamertag, clan, event_name, assigned_spawn,
+            interaction, guild, server_data, gamertag, clan, event_name, assigned_spawn,
             spawn_coords, kit_name, user_id, is_new_clan,
         ))
 
