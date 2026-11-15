@@ -1,90 +1,201 @@
 # helpers/rcon.py
-# Console-listener registry + thin RCON send wrapper.
-#
-# IMPORTANT: this module does NOT open its own RCON/WebSocket connections.
-# Sending commands is already handled by cogs/game_servers.py
-# (send_rcon_command), and console *output* is already streamed by
-# cogs/logs.py's persistent per-server WebSocket listener. Rather than open a
-# second competing connection to the same game server, logs.py forwards every
-# raw console line it receives into emit_console_message() below, which then
-# fans it out to whatever registers via register_console_listener() (e.g.
-# koth.py / nuketown.py's coordinate + death-event parsers).
-#
-# Public API:
-#   register_console_listener(callback)                         -- subscribe
-#   emit_console_message(guild_id, server_id, message)           -- publish (called by logs.py)
-#   get_rcon_connection(guild_id, server_id)                     -- optional convenience wrapper
+# Shared RCON helpers: console listeners, reusable command sockets and a
+# lightweight connection adapter for bot-level consumers.
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
-from typing import Awaitable, Callable, List, Optional
+import os
+import random
+from typing import Callable, List, Optional
 
 log = logging.getLogger("helpers.rcon")
 
+RCON_PROVIDER = os.getenv("RUST_CONSOLE_PROVIDER", "nitrado_rce").strip().lower()
+NITRADO_RCE_MESSAGE = (
+    "This server is configured as Nitrado Rust Console Edition, which this "
+    "project treats as having no supported external RCON command endpoint. "
+    "If your provider supplies a separate compatible WebRCON gateway, set "
+    "RUST_CONSOLE_PROVIDER=other_rcon."
+)
+
+
+def is_nitrado_rce_mode() -> bool:
+    return RCON_PROVIDER in {"nitrado", "nitrado_rce", "rce"}
+
+
 _console_listeners: List[Callable] = []
+
+# A persistent listener socket can also carry command requests. This avoids
+# opening a new WebSocket for every command and reuses the exact URL/path that
+# the listener has already proven can upgrade successfully.
+_command_sockets: dict[tuple[str, int, str], dict] = {}
+
+
+def _socket_key(host: str, port: int, password: str) -> tuple[str, int, str]:
+    return str(host).strip(), int(port), str(password or "")
 
 
 def register_console_listener(callback: Callable) -> None:
-    """Register a callback that receives (guild_id, server_id, message) on RCON console output."""
-    _console_listeners.append(callback)
+    if callback not in _console_listeners:
+        _console_listeners.append(callback)
+
+
+def unregister_console_listener(callback: Callable) -> None:
+    try:
+        _console_listeners.remove(callback)
+    except ValueError:
+        pass
 
 
 async def emit_console_message(guild_id, server_id, message: str) -> None:
-    """
-    Call this whenever a raw console line arrives from a real RCON connection.
-    cogs/logs.py's persistent listener calls this for every line it reads, so
-    all registered listeners see the same live feed instead of each cog
-    opening its own competing connection to the game server.
-    """
     for cb in list(_console_listeners):
         try:
             result = cb(str(guild_id), str(server_id), message)
             if asyncio.iscoroutine(result):
                 await result
-        except Exception as e:
-            log.error("[rcon] Console listener error: %s", e)
+        except Exception as exc:
+            log.error("[rcon] Console listener error: %s", exc)
 
 
-class _RconConnection:
-    """
-    Lightweight adapter exposing `.is_connected` / `.send_command()` on top of
-    the existing one-shot RCON sender in cogs.game_servers, for callers that
-    want a connection-shaped object instead of raw host/port/password.
-    """
+def register_command_socket(host: str, port: int, password: str, ws, url: str) -> None:
+    """Publish a connected listener socket for command reuse."""
+    key = _socket_key(host, port, password)
+    previous = _command_sockets.get(key)
+    _command_sockets[key] = {
+        "ws": ws,
+        "url": str(url),
+        "pending": {},
+        "send_lock": asyncio.Lock(),
+    }
+    if previous and previous.get("ws") is not ws:
+        for future in previous.get("pending", {}).values():
+            if not future.done():
+                future.set_exception(ConnectionError("RCON listener socket was replaced"))
 
-    def __init__(self, host: str, port: int, password: str):
-        self.host = host
-        self.port = port
-        self.password = password
+
+def get_known_rcon_url(host: str, port: int, password: str) -> Optional[str]:
+    entry = _command_sockets.get(_socket_key(host, port, password))
+    return str(entry.get("url")) if entry and entry.get("url") else None
+
+
+def unregister_command_socket(host: str, port: int, password: str, ws) -> None:
+    key = _socket_key(host, port, password)
+    entry = _command_sockets.get(key)
+    if not entry or entry.get("ws") is not ws:
+        return
+    _command_sockets.pop(key, None)
+    for future in entry.get("pending", {}).values():
+        if not future.done():
+            future.set_exception(ConnectionError("RCON listener socket disconnected"))
+
+
+async def dispatch_command_response(host: str, port: int, password: str, raw) -> None:
+    """Resolve a command future when the listener receives its matching reply."""
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    identifier = data.get("Identifier")
+    if identifier is None:
+        return
+    entry = _command_sockets.get(_socket_key(host, port, password))
+    if not entry:
+        return
+    future = entry.get("pending", {}).pop(identifier, None)
+    if future is None:
+        # Some WebRCON implementations normalize identifiers to strings.
+        future = entry.get("pending", {}).pop(str(identifier), None)
+    if future and not future.done():
+        future.set_result(data)
+
+
+async def send_via_listener_socket(
+    host: str,
+    port: int,
+    password: str,
+    command: str,
+    timeout: float = 8.0,
+) -> tuple[bool, str]:
+    """Send over an already-connected listener socket; bool says if used."""
+    entry = _command_sockets.get(_socket_key(host, port, password))
+    if not entry:
+        return False, ""
+    ws = entry.get("ws")
+    if ws is None or getattr(ws, "closed", False):
+        unregister_command_socket(host, port, password, ws)
+        return False, ""
+
+    identifier = random.randint(10000, 2_000_000_000)
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+    pending = entry["pending"]
+    pending[identifier] = future
+    try:
+        async with entry["send_lock"]:
+            await ws.send(json.dumps({"Identifier": identifier, "Message": command, "Name": "WebRcon"}))
+        data = await asyncio.wait_for(future, timeout=max(0.25, float(timeout)))
+        return True, str(data.get("Message", ""))
+    except asyncio.TimeoutError:
+        pending.pop(identifier, None)
+        raise TimeoutError(f"RCON command timed out waiting for reply to {command!r}")
+    except Exception:
+        pending.pop(identifier, None)
+        raise
+
+
+class RconConnection:
+    """Connection-shaped adapter backed by the shared WebRCON command sender."""
+
+    def __init__(self, host: str, port: int, password: str = ""):
+        self.host = str(host or "").strip()
+        self.port = int(port or 0)
+        self.password = str(password or "")
 
     @property
     def is_connected(self) -> bool:
-        return bool(self.host and self.port)
+        # True means configured and eligible; the actual socket may reconnect
+        # through the listener or one-shot sender on the next command.
+        return bool(self.host and self.port and not is_nitrado_rce_mode())
 
     async def send_command(self, command: str, timeout: float = 10.0):
-        from cogs.game_servers import send_rcon_command as _gs_rcon
-        return await _gs_rcon(self.host, int(self.port), self.password, command, timeout=timeout)
+        if is_nitrado_rce_mode():
+            raise RuntimeError(NITRADO_RCE_MESSAGE)
+        from cogs.game_servers import send_rcon_command
+        return await send_rcon_command(
+            self.host, self.port, self.password, command, timeout=timeout
+        )
 
 
-async def get_rcon_connection(guild_id, server_id) -> Optional[_RconConnection]:
-    """
-    Returns an RCON connection object for the given guild/server (looked up
-    from the game_servers table), or None if the server isn't registered.
-    """
+# Backwards-compatible private name for code that may still import it.
+_RconConnection = RconConnection
+
+
+def create_rcon_connection(host: str, port: int, password: str = "") -> Optional[RconConnection]:
+    if not host or not port or is_nitrado_rce_mode():
+        return None
+    return RconConnection(host, int(port), password)
+
+
+async def get_rcon_connection(guild_id, server_id) -> Optional[RconConnection]:
+    """Look up a registered server's RCON credentials and return an adapter."""
     import aiosqlite
     from db import DB_PATH
 
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
-            "SELECT rcon_host, rcon_port, rcon_password FROM game_servers WHERE guild_id=? AND server_id=?",
+            "SELECT rcon_host, rcon_port, rcon_password FROM game_servers WHERE guild_id=? AND server_id=? LIMIT 1",
             (int(guild_id), str(server_id)),
         )
         row = await cur.fetchone()
 
     if not row or not row["rcon_host"] or not row["rcon_port"]:
         return None
-
-    return _RconConnection(row["rcon_host"], int(row["rcon_port"]), row["rcon_password"] or "")
+    return create_rcon_connection(
+        row["rcon_host"], int(row["rcon_port"]), row["rcon_password"] or ""
+    )
