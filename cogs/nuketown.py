@@ -631,7 +631,7 @@ class NuketownRconHelper:
 
     @staticmethod
     async def verify_connection(server_data: dict) -> dict:
-        result = await NuketownRconHelper.send_command(server_data, 'status', 1)
+        result = await NuketownRconHelper.send_command(server_data, 'serverinfo', 1)
         return {'connected': result['success'], 'error': None if result['success'] else result.get('error')}
 
     @staticmethod
