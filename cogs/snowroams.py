@@ -33,6 +33,7 @@ EVENT_KEY = "snowroams"
 EVENT_TYPE = "snowroams"
 EVENT_LABEL = "Snowroams"
 SPAWN_COUNT = 12
+MAX_GATES = 12
 ZONE_RADIUS = 4
 MAX_NODE_COUNT = 100
 BRAND_CYAN = 0x00FFFF
@@ -221,7 +222,7 @@ async def _handle_console_message(guild_id: str, server_id: str, message: str) -
 
 
 class SnowroamsSetupView(discord.ui.View):
-    """Staff panel for capturing twelve gate spawns and a node-spawn center."""
+    """Staff panel for capturing configured gate spawns and a node-spawn center."""
 
     def __init__(
         self,
@@ -229,14 +230,16 @@ class SnowroamsSetupView(discord.ui.View):
         server_data: dict,
         guild_id: str,
         owner_id: int,
+        gate_count: int,
     ):
         super().__init__(timeout=1800)
         self.bot = bot
         self.server_data = server_data
         self.guild_id = str(guild_id)
         self.owner_id = int(owner_id)
+        self.gate_count = max(1, min(MAX_GATES, int(gate_count)))
         self.message: Optional[discord.Message] = None
-        for index in range(SPAWN_COUNT):
+        for index in range(self.gate_count):
             button = discord.ui.Button(
                 label=f"Gate {index + 1}",
                 style=discord.ButtonStyle.secondary,
@@ -250,7 +253,7 @@ class SnowroamsSetupView(discord.ui.View):
             label="Set Node Center",
             emoji="⛏️",
             style=discord.ButtonStyle.primary,
-            row=3,
+            row=(self.gate_count + 3) // 4,
             custom_id="snowroams_node_center",
         )
         node_button.callback = self._make_callback(None)
@@ -260,7 +263,7 @@ class SnowroamsSetupView(discord.ui.View):
         if int(interaction.user.id) != self.owner_id:
             await interaction.response.send_message(
                 "Only the person who opened this setup panel can capture its positions.",
-                ephemeral=True,
+                ephemeral=False,
             )
             return False
         return True
@@ -275,7 +278,7 @@ class SnowroamsSetupView(discord.ui.View):
         interaction: discord.Interaction,
         spawn_index: Optional[int],
     ) -> None:
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=False)
         server_id = str(self.server_data.get("serverId", ""))
         gamertag = await _db_get_gamertag(
             int(self.guild_id), int(interaction.user.id), server_id
@@ -283,7 +286,7 @@ class SnowroamsSetupView(discord.ui.View):
         if not gamertag:
             await interaction.followup.send(
                 "Link your in-game name with `/link` before capturing positions.",
-                ephemeral=True,
+                ephemeral=False,
             )
             return
         try:
@@ -305,8 +308,9 @@ class SnowroamsSetupView(discord.ui.View):
                 event_data = _event_for(server) or {}
                 if event_data.get("active"):
                     raise RuntimeError("Stop the active Snowroams event before changing its setup.")
-                points = event_data.setdefault("spawnPoints", [None] * SPAWN_COUNT)
-                while len(points) < SPAWN_COUNT:
+                gate_count = int((event_data.get("setupData") or {}).get("gateCount", SPAWN_COUNT))
+                points = event_data.setdefault("spawnPoints", [None] * gate_count)
+                while len(points) < gate_count:
                     points.append(None)
                 point = {
                     "coordinates": _safe_coordinates(coords),
@@ -333,28 +337,28 @@ class SnowroamsSetupView(discord.ui.View):
             await interaction.followup.send(
                 f"✅ {response} Coordinates: "
                 f"`{coords['x']:.1f}, {coords['y']:.1f}, {coords['z']:.1f}`",
-                ephemeral=True,
+                ephemeral=False,
             )
         except Exception as exc:
             await interaction.followup.send(
                 f"Could not capture that position: {exc}\n"
                 "Make sure you are online in-game and standing at the intended spot.",
-                ephemeral=True,
+                ephemeral=False,
             )
 
     def _setup_embed(self, configured: int, node_ready: bool) -> discord.Embed:
         embed = discord.Embed(
             title="❄️ Snowroams Setup",
             description=(
-                f"Capture all **12 gate/spawn points** by standing at each location "
+                f"Capture all **{self.gate_count} gate/spawn points** by standing at each location "
                 "in-game and clicking its button. Each point becomes a green, "
-                "4-unit spherical no-build/no-PvP zone while the event runs.\n\n"
+                "4-unit spherical no-build/no-damage zone if anti-camp zones are enabled at start.\n\n"
                 "Set **Node Center** if you want event ore nodes; nodes are placed "
                 "around that point, outside the spawn-zone radius."
             ),
             color=BRAND_CYAN,
         )
-        embed.add_field(name="Gate points", value=f"{configured}/{SPAWN_COUNT}", inline=True)
+        embed.add_field(name="Gate points", value=f"{configured}/{self.gate_count}", inline=True)
         embed.add_field(name="Node center", value="✅ Set" if node_ready else "Optional", inline=True)
         embed.add_field(name="Server", value=self.server_data.get("serverName", "Unknown"), inline=True)
         embed.set_footer(text="Panel expires in 30 minutes • click a button again to replace a position")
@@ -410,12 +414,13 @@ class SnowroamsCog(commands.Cog):
         if interaction.response.is_done():
             await interaction.edit_original_response(embed=embed)
         else:
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await interaction.response.send_message(embed=embed, ephemeral=False)
 
-    @snowroams.command(name="setup", description="Configure 12 gate spawns and the resource-node area")
+    @snowroams.command(name="setup", description="Configure gate spawns and the resource-node area")
     @app_commands.describe(
         server="Game server to configure",
         announcement_channel="Where event start and results are posted",
+        gate_count="Number of gate/spawn points to configure (1–12)",
         ping_role="Optional role to ping when the event starts",
     )
     @app_commands.autocomplete(server=_server_autocomplete)
@@ -424,9 +429,10 @@ class SnowroamsCog(commands.Cog):
         interaction: discord.Interaction,
         server: str,
         announcement_channel: discord.TextChannel,
+        gate_count: app_commands.Range[int, 1, MAX_GATES] = MAX_GATES,
         ping_role: Optional[discord.Role] = None,
     ) -> None:
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=False)
         guild_data, server_data = await self._get_server(interaction, server)
         if not server_data:
             await self._send_error(interaction, "Game server not found.")
@@ -441,19 +447,20 @@ class SnowroamsCog(commands.Cog):
         event_data.setdefault("setupData", {})
         event_data["setupData"].update({
             "announcementChannelId": str(announcement_channel.id),
+            "gateCount": int(gate_count),
             "pingRoleId": str(ping_role.id) if ping_role else None,
         })
-        points = event_data.setdefault("spawnPoints", [None] * SPAWN_COUNT)
-        if len(points) < SPAWN_COUNT:
-            points.extend([None] * (SPAWN_COUNT - len(points)))
-        elif len(points) > SPAWN_COUNT:
-            del points[SPAWN_COUNT:]
+        old_points = event_data.get("spawnPoints") or []
+        points = list(old_points[:gate_count])
+        points.extend([None] * (gate_count - len(points)))
+        event_data["spawnPoints"] = points
         event_data.update({"eventKey": EVENT_KEY, "active": False})
         if not await _save_event(str(interaction.guild_id), str(server_data["serverId"]), event_data):
             await self._send_error(interaction, "Could not save event setup to the bot database.")
             return
         view = SnowroamsSetupView(
-            self.bot, server_data, str(interaction.guild_id), int(interaction.user.id)
+            self.bot, server_data, str(interaction.guild_id), int(interaction.user.id),
+            gate_count=int(gate_count),
         )
         view.message = await interaction.followup.send(
             embed=view._setup_embed(
@@ -461,7 +468,7 @@ class SnowroamsCog(commands.Cog):
                 bool((event_data.get("setupData") or {}).get("nodeCenter")),
             ),
             view=view,
-            ephemeral=True,
+            ephemeral=False,
             wait=True,
         )
 
@@ -471,6 +478,8 @@ class SnowroamsCog(commands.Cog):
         duration_minutes="How long the event runs (1–480 minutes)",
         kit="Kit given at each event join/rejoin",
         max_kit_uses="Maximum kit grants per player, including the first join",
+        team_limit="Maximum players allowed per clan (optional)",
+        anti_camp_zones="Create protected green zones at the gate spawns",
         node_type="Optional resource node type to spawn",
         node_amount="Number of nodes to spawn (0–100)",
     )
@@ -487,10 +496,12 @@ class SnowroamsCog(commands.Cog):
         duration_minutes: app_commands.Range[int, 1, 480] = 60,
         kit: str = "SNOWROAMS",
         max_kit_uses: app_commands.Range[int, 1, 20] = 3,
+        team_limit: Optional[app_commands.Range[int, 1, 20]] = None,
+        anti_camp_zones: bool = True,
         node_type: str = "none",
         node_amount: app_commands.Range[int, 0, MAX_NODE_COUNT] = 0,
     ) -> None:
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=False)
         guild_id = str(interaction.guild_id)
         guild_data, server_data = await self._get_server(interaction, server)
         if not server_data:
@@ -515,10 +526,13 @@ class SnowroamsCog(commands.Cog):
             )
             event_data = _event_for(server_data or {}) or {}
             points = event_data.get("spawnPoints") or []
-            if len(points) != SPAWN_COUNT or any(not p or not p.get("coordinates") for p in points):
+            gate_count = int((event_data.get("setupData") or {}).get("gateCount", SPAWN_COUNT))
+            if not 1 <= gate_count <= MAX_GATES or len(points) != gate_count or any(
+                not p or not p.get("coordinates") for p in points
+            ):
                 await self._send_error(
                     interaction,
-                    f"Setup needs all {SPAWN_COUNT} gate/spawn positions. Run `/snowroams setup` first.",
+                    f"Setup needs all {gate_count} gate/spawn positions. Run `/snowroams setup` first.",
                 )
                 return
             if event_data.get("active"):
@@ -550,35 +564,40 @@ class SnowroamsCog(commands.Cog):
                 )
                 return
 
-            zone_names = self._zone_names(guild_id, str(server_data["serverId"]))
+            all_zone_names = self._zone_names(
+                guild_id, str(server_data["serverId"]), MAX_GATES
+            )
+            zone_names = all_zone_names[:gate_count] if anti_camp_zones else []
             created_zones: list[str] = []
-            for index, coords in enumerate(spawn_coordinates):
-                name = zone_names[index]
-                # Replace only this cog's deterministic zone, then create it
-                # protected from PvP/building and set the visible green color.
-                await KothRconHelper.send_command(server_data, f'zones.deletecustomzone "{name}"', 1)
-                created_zones.append(name)
-                command = (
-                    f'zones.createcustomzone "{name}" '
-                    f'{float(coords["x"]):.2f},{float(coords["y"]):.2f},{float(coords["z"]):.2f} '
-                    f'360 sphere {ZONE_RADIUS} 0 0 0 0 0'
-                )
-                result = await KothRconHelper.send_command(server_data, command, 1)
-                if not result.get("success"):
-                    await self._delete_zones(server_data, created_zones)
-                    await self._send_error(interaction, f"Could not create protected gate zone {index + 1}.")
-                    return
-                color_result = await KothRconHelper.send_command(
-                    server_data, f'zones.editcustomzone "{name}" color "(0,255,0)"', 1
-                )
-                if not color_result.get("success"):
-                    await self._delete_zones(server_data, created_zones)
-                    await self._send_error(interaction, f"Could not set gate zone {index + 1} to green.")
-                    return
+            # Remove orphaned zones from an interrupted run. When the toggle is
+            # off, no gate zones are created for this event.
+            await self._delete_zones(server_data, all_zone_names)
+            if anti_camp_zones:
+                for index, coords in enumerate(spawn_coordinates):
+                    name = zone_names[index]
+                    command = (
+                        f'zones.createcustomzone "{name}" '
+                        f'{float(coords["x"]):.2f},{float(coords["y"]):.2f},{float(coords["z"]):.2f} '
+                        f'360 sphere {ZONE_RADIUS} 0 0 0 0 0'
+                    )
+                    result = await KothRconHelper.send_command(server_data, command, 1)
+                    if not result.get("success"):
+                        await self._delete_zones(server_data, created_zones + [name])
+                        await self._send_error(interaction, f"Could not create protected gate zone {index + 1}.")
+                        return
+                    created_zones.append(name)
+                    color_result = await KothRconHelper.send_command(
+                        server_data, f'zones.editcustomzone "{name}" color "(0,255,0)"', 1
+                    )
+                    if not color_result.get("success"):
+                        await self._delete_zones(server_data, created_zones)
+                        await self._send_error(interaction, f"Could not set gate zone {index + 1} to green.")
+                        return
 
             node_shortname = {"metal": "metal-ore", "sulfur": "sulfur-ore"}.get(node_type)
             spawned_nodes = 0
             node_errors = 0
+            spawned_node_positions: list[dict[str, float]] = []
             if node_amount and node_shortname and safe_node_center:
                 spawn_points = spawn_coordinates
                 placed_positions: list[tuple[float, float, float]] = []
@@ -619,6 +638,9 @@ class SnowroamsCog(commands.Cog):
                     if result.get("success"):
                         spawned_nodes += 1
                         placed_positions.append(position)
+                        spawned_node_positions.append({
+                            "x": round(x, 2), "y": round(y, 2), "z": round(z, 2),
+                        })
                     else:
                         node_errors += 1
 
@@ -633,9 +655,12 @@ class SnowroamsCog(commands.Cog):
                 "startedBy": str(interaction.user.id),
                 "kit": safe_kit,
                 "maxKitUses": int(max_kit_uses),
+                "teamLimit": int(team_limit) if team_limit is not None else None,
+                "antiCampZones": bool(anti_camp_zones),
                 "nodeType": node_type,
                 "nodeAmount": int(node_amount),
                 "nodesSpawned": spawned_nodes,
+                "nodeSpawnPositions": spawned_node_positions,
                 "participants": [],
                 "zoneNames": zone_names,
                 "winMessageSent": False,
@@ -671,6 +696,9 @@ class SnowroamsCog(commands.Cog):
                 )
                 embed.add_field(name="Kit", value=discord.utils.escape_markdown(str(kit)), inline=True)
                 embed.add_field(name="Kit grants per player", value=str(max_kit_uses), inline=True)
+                embed.add_field(name="Gate count", value=str(gate_count), inline=True)
+                embed.add_field(name="Team limit", value=str(team_limit) if team_limit else "Unlimited", inline=True)
+                embed.add_field(name="Anti-camp zones", value="On" if anti_camp_zones else "Off", inline=True)
                 embed.add_field(name="Resources", value=f"{node_amount} × {node_label}", inline=True)
                 content = f"<@&{ping_role_id}>" if ping_role_id else None
                 try:
@@ -689,7 +717,7 @@ class SnowroamsCog(commands.Cog):
     @app_commands.describe(server="Game server with the active event")
     @app_commands.autocomplete(server=_server_autocomplete)
     async def join_event(self, interaction: discord.Interaction, server: str) -> None:
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=False)
         guild_id = str(interaction.guild_id)
         guild_data, server_data = await self._get_server(interaction, server)
         if not server_data:
@@ -732,9 +760,24 @@ class SnowroamsCog(commands.Cog):
             if participant and not participant.get("isDead"):
                 await self._send_error(interaction, "You are already alive in this event.")
                 return
+            team_limit = event_data.get("teamLimit")
+            if team_limit:
+                target_clan = str(clan).casefold()
+                clan_members = sum(
+                    1 for member in participants
+                    if member is not participant
+                    and str(member.get("clan", "")).casefold() == target_clan
+                )
+                if clan_members >= int(team_limit):
+                    await self._send_error(
+                        interaction,
+                        f"Your clan has reached its team limit of {team_limit} players.",
+                    )
+                    return
+            gate_count = max(1, len(event_data.get("spawnPoints") or []))
             spawn_index = (
                 int(participant.get("joinCount", 0)) if participant else len(participants)
-            ) % SPAWN_COUNT
+            ) % gate_count
             coords = (event_data["spawnPoints"][spawn_index] or {})["coordinates"]
             teleport = await KothRconHelper.teleport_player(server_data, safe_name, coords)
             if not teleport.get("success"):
@@ -808,7 +851,7 @@ class SnowroamsCog(commands.Cog):
     @app_commands.describe(server="Game server to view")
     @app_commands.autocomplete(server=_server_autocomplete)
     async def view_event(self, interaction: discord.Interaction, server: str) -> None:
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=False)
         _, server_data = await self._get_server(interaction, server)
         if not server_data:
             await self._send_error(interaction, "Game server not found.")
@@ -836,13 +879,28 @@ class SnowroamsCog(commands.Cog):
         if event_data.get("active") and ends_at:
             embed.add_field(name="Ends", value=f"<t:{ends_at}:R>", inline=True)
         embed.add_field(name="Players", value=str(len(participants)), inline=True)
+        embed.add_field(
+            name="Gates",
+            value=str(len(event_data.get("spawnPoints") or [])),
+            inline=True,
+        )
+        embed.add_field(
+            name="Team limit",
+            value=str(event_data["teamLimit"]) if event_data.get("teamLimit") else "Unlimited",
+            inline=True,
+        )
+        embed.add_field(
+            name="Anti-camp zones",
+            value="On" if event_data.get("antiCampZones") else "Off",
+            inline=True,
+        )
         await interaction.edit_original_response(embed=embed)
 
     @snowroams.command(name="stop", description="Stop Snowroams now and publish the kill standings")
     @app_commands.describe(server="Game server with the active event")
     @app_commands.autocomplete(server=_server_autocomplete)
     async def stop_event(self, interaction: discord.Interaction, server: str) -> None:
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=False)
         _, server_data = await self._get_server(interaction, server)
         if not server_data:
             await self._send_error(interaction, "Game server not found.")
@@ -850,19 +908,25 @@ class SnowroamsCog(commands.Cog):
         if not self._is_admin(interaction, server_data):
             await self._send_error(interaction, "You need a configured staff role or Discord Administrator.")
             return
-        await self._finish_event(
+        finish_result = await self._finish_event(
             str(interaction.guild_id), str(server_data["serverId"]), server_data,
             reason="stopped by staff",
         )
+        if finish_result.get("nodeCleanupStatus") == "failed":
+            stop_text = "Snowroams ended, but the node cleanup command failed."
+        elif finish_result.get("nodeCleanupStatus") == "sent":
+            stop_text = "Snowroams ended; the node cleanup command was sent."
+        else:
+            stop_text = "Snowroams ended; no Snowroams nodes needed cleanup."
         await interaction.edit_original_response(
-            embed=discord.Embed(description="Snowroams ended; its protected zones were removed.", color=BRAND_CYAN)
+            embed=discord.Embed(description=stop_text, color=BRAND_CYAN)
         )
 
     @snowroams.command(name="remove", description="Remove inactive Snowroams setup from this server")
     @app_commands.describe(server="Game server to remove setup from")
     @app_commands.autocomplete(server=_server_autocomplete)
     async def remove_event(self, interaction: discord.Interaction, server: str) -> None:
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=False)
         guild_id = str(interaction.guild_id)
         _, server_data = await self._get_server(interaction, server)
         if not server_data:
@@ -889,10 +953,10 @@ class SnowroamsCog(commands.Cog):
         )
 
     @staticmethod
-    def _zone_names(guild_id: str, server_id: str) -> list[str]:
+    def _zone_names(guild_id: str, server_id: str, gate_count: int) -> list[str]:
         safe_server = re.sub(r"[^A-Za-z0-9]", "", str(server_id))[-8:] or "server"
         prefix = f"SR{str(guild_id)[-6:]}{safe_server}"
-        return [f"{prefix}G{i + 1:02d}" for i in range(SPAWN_COUNT)]
+        return [f"{prefix}G{i + 1:02d}" for i in range(gate_count)]
 
     @staticmethod
     async def _delete_zones(server_data: dict, names: list[str]) -> None:
@@ -903,6 +967,35 @@ class SnowroamsCog(commands.Cog):
                 )
             except Exception:
                 pass
+
+    @staticmethod
+    async def _delete_spawned_nodes(server_data: dict, event_data: dict) -> dict:
+        node_count = int(event_data.get("nodesSpawned", 0) or 0)
+        shortname = {"metal": "metal-ore", "sulfur": "sulfur-ore"}.get(
+            str(event_data.get("nodeType", "")).lower()
+        )
+        if node_count <= 0 or not shortname:
+            return {"nodeCleanupStatus": "not_needed"}
+        command = f"entity.deleteentity {shortname} 800"
+        try:
+            result = await KothRconHelper.send_command(server_data, command, 1)
+            if result.get("success"):
+                return {
+                    "nodeCleanupStatus": "sent",
+                    "nodeCleanupCommand": command,
+                    "nodeCleanupCount": node_count,
+                }
+            return {
+                "nodeCleanupStatus": "failed",
+                "nodeCleanupCommand": command,
+                "nodeCleanupError": result.get("error") or "RCON did not accept the command",
+            }
+        except Exception as exc:
+            return {
+                "nodeCleanupStatus": "failed",
+                "nodeCleanupCommand": command,
+                "nodeCleanupError": str(exc),
+            }
 
     def _start_timer(self, guild_id: str, server_id: str, ends_at: int) -> None:
         key = f"{guild_id}:{server_id}"
@@ -959,7 +1052,7 @@ class SnowroamsCog(commands.Cog):
         server_id: str,
         server_data: dict,
         reason: str,
-    ) -> None:
+    ) -> dict:
         async with _lock_for(guild_id, server_id):
             fresh = await get_guild_data(guild_id, True, False) or {}
             server_index = next(
@@ -968,11 +1061,11 @@ class SnowroamsCog(commands.Cog):
                 -1,
             )
             if server_index < 0:
-                return
+                return {"nodeCleanupStatus": "failed"}
             server_data = fresh["servers"][server_index]
             event_data = _event_for(server_data)
             if not event_data or not event_data.get("active"):
-                return
+                return {"nodeCleanupStatus": "not_active"}
 
             participants = event_data.get("participants") or []
             scores: dict[str, int] = {}
@@ -990,6 +1083,8 @@ class SnowroamsCog(commands.Cog):
             except Exception as exc:
                 print(f"[Snowroams] Leaderboard write failed: {exc}")
             await self._delete_zones(server_data, event_data.get("zoneNames") or [])
+            node_cleanup = await self._delete_spawned_nodes(server_data, event_data)
+            event_data.update(node_cleanup)
 
             result_lines = [
                 f"**{clan}** — {scores[clan]} player kills"
@@ -1007,6 +1102,13 @@ class SnowroamsCog(commands.Cog):
                 color=BRAND_CYAN,
                 timestamp=datetime.now(timezone.utc),
             )
+            if node_cleanup.get("nodeCleanupStatus") == "sent":
+                cleanup_text = f"Cleanup command sent for {node_cleanup.get('nodeCleanupCount', 0)} event nodes."
+            elif node_cleanup.get("nodeCleanupStatus") == "failed":
+                cleanup_text = "Node cleanup command failed; staff should check the server console."
+            else:
+                cleanup_text = "No event nodes needed cleanup."
+            result_embed.add_field(name="Node cleanup", value=cleanup_text, inline=False)
             result_embed.set_footer(text=f"Event {reason}; no players were teleported home.")
             channel_id = (event_data.get("setupData") or {}).get("announcementChannelId")
             guild = self.bot.get_guild(int(guild_id))
@@ -1054,6 +1156,7 @@ class SnowroamsCog(commands.Cog):
             if task and task is not asyncio.current_task() and not task.done():
                 task.cancel()
                 self._timers.pop(key, None)
+            return node_cleanup
 
 
 async def setup(bot: commands.Bot) -> None:
