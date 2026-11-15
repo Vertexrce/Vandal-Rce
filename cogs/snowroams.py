@@ -65,94 +65,51 @@ def _safe_coordinates(coords: dict) -> dict[str, float]:
     return values
 
 
-def _extract_spawned_entity_id(response: object) -> Optional[str]:
-    """Find the network ID returned by Rust's entity.spawn command."""
-    id_keys = {
-        "entityid", "entity_id", "networkid", "network_id", "netid", "net_id",
-        "spawnedentityid", "spawned_entity_id",
-    }
-    text_keys = {"response", "output", "message", "raw", "result", "data", "details"}
-
-    if isinstance(response, dict):
-        for key, value in response.items():
-            if str(key).casefold() in id_keys and isinstance(value, (int, str)):
-                candidate = str(value).strip()
-                if candidate.isdigit() and len(candidate) >= 3:
-                    return candidate
-        for key, value in response.items():
-            if str(key).casefold() in text_keys or isinstance(value, (dict, list, tuple)):
-                found = _extract_spawned_entity_id(value)
-                if found:
-                    return found
-        return None
-    if isinstance(response, (list, tuple)):
-        for value in response:
-            found = _extract_spawned_entity_id(value)
-            if found:
-                return found
-        return None
-    if not isinstance(response, str):
-        return None
-
-    text = response.strip().strip("`'\" ")
-    if text.isdigit() and len(text) >= 3:
-        return text
-    patterns = (
-        r"\b(?:network\s*(?:entity\s*)?id|net\s*id|entity\s*(?:network\s*)?id)"
-        r"\s*[:=#]?\s*['\"]?(\d{3,})\b",
-        r"\b(?:entity|net)\s*#\s*(\d{3,})\b",
-    )
-    for pattern in patterns:
-        match = re.search(pattern, text, re.IGNORECASE)
-        if match:
-            return match.group(1)
-    return None
-
-
-def _compact_node_positions(
+def _stacked_node_positions(
     center: dict[str, float],
     count: int,
-    spawn_points: list[dict[str, float]],
 ) -> list[tuple[float, float, float]]:
-    """Arrange nodes in a tight grid around the saved center, outside gate zones."""
-    spacing = 3.0
-    search_limit = max(4, math.ceil(math.sqrt(max(1, count))) * 2 + 4)
-    offsets = [
-        (column, row)
-        for row in range(-search_limit, search_limit + 1)
-        for column in range(-search_limit, search_limit + 1)
-    ]
-    offsets.sort(
-        key=lambda offset: (
-            max(abs(offset[0]), abs(offset[1])),
-            abs(offset[0]) + abs(offset[1]),
-            offset[1],
-            offset[0],
-        )
-    )
+    """Place every requested node at the saved coordinates as one stack."""
+    position = (center["x"], center["y"], center["z"])
+    return [position] * max(0, int(count))
 
-    positions: list[tuple[float, float, float]] = []
-    for column, row in offsets:
-        candidate = (
-            center["x"] + column * spacing,
-            center["y"],
-            center["z"] + row * spacing,
-        )
-        if any(
-            math.hypot(candidate[0] - gate["x"], candidate[2] - gate["z"])
-            < ZONE_RADIUS + 1
-            for gate in spawn_points
-        ):
+
+def _team_spawn_index(event_data: dict, gate_count: int, clan: str) -> int:
+    """Keep every member of a clan on the gate first assigned to that clan."""
+    gate_count = max(1, int(gate_count))
+    participants = event_data.get("participants") or []
+    assignments = event_data.get("teamSpawnAssignments")
+    if not isinstance(assignments, dict):
+        assignments = {}
+        event_data["teamSpawnAssignments"] = assignments
+
+    def joined_at(participant: dict) -> int:
+        try:
+            return int(participant.get("joinedAt", participant.get("lastJoinedAt", 0)) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    # Migrate events created before team assignments were persisted.
+    for participant in sorted(participants, key=joined_at):
+        existing_clan = str(participant.get("clan") or "").strip().casefold()
+        if not existing_clan or existing_clan in assignments:
             continue
-        if any(
-            math.hypot(candidate[0] - prior[0], candidate[2] - prior[2]) < spacing
-            for prior in positions
-        ):
+        try:
+            existing_spawn = int(participant.get("assignedSpawn", -1))
+        except (TypeError, ValueError):
             continue
-        positions.append(candidate)
-        if len(positions) >= count:
-            break
-    return positions
+        if 0 <= existing_spawn < gate_count:
+            assignments[existing_clan] = existing_spawn
+
+    team_key = str(clan).strip().casefold()
+    try:
+        spawn_index = int(assignments.get(team_key, -1))
+    except (TypeError, ValueError):
+        spawn_index = -1
+    if not 0 <= spawn_index < gate_count:
+        spawn_index = len(assignments) % gate_count
+        assignments[team_key] = spawn_index
+    return spawn_index
 
 
 def _safe_game_text(value: str, max_length: int = 64) -> str:
@@ -853,13 +810,9 @@ class SnowroamsCog(commands.Cog):
             node_shortname = {"metal": "metal-ore", "sulfur": "sulfur-ore"}.get(node_type)
             spawned_nodes = 0
             node_errors = 0
-            node_tracking_failures = 0
-            spawned_node_ids: list[str] = []
             spawned_node_positions: list[dict[str, object]] = []
             if node_amount and node_shortname and safe_node_center:
-                positions = _compact_node_positions(
-                    safe_node_center, int(node_amount), spawn_coordinates
-                )
+                positions = _stacked_node_positions(safe_node_center, int(node_amount))
                 node_errors += int(node_amount) - len(positions)
                 for position in positions:
                     x, y, z = position
@@ -870,18 +823,11 @@ class SnowroamsCog(commands.Cog):
                     )
                     if result.get("success"):
                         spawned_nodes += 1
-                        entity_id = _extract_spawned_entity_id(result)
-                        node_record: dict[str, object] = {
+                        spawned_node_positions.append({
                             "x": round(x, 2),
                             "y": round(y, 2),
                             "z": round(z, 2),
-                            "entityId": entity_id,
-                        }
-                        spawned_node_positions.append(node_record)
-                        if entity_id:
-                            spawned_node_ids.append(entity_id)
-                        else:
-                            node_tracking_failures += 1
+                        })
                     else:
                         node_errors += 1
 
@@ -902,9 +848,8 @@ class SnowroamsCog(commands.Cog):
                 "nodeAmount": int(node_amount),
                 "nodesSpawned": spawned_nodes,
                 "nodeSpawnPositions": spawned_node_positions,
-                "nodeSpawnEntityIds": spawned_node_ids,
-                "nodeTrackingFailures": node_tracking_failures,
                 "participants": [],
+                "teamSpawnAssignments": {},
                 "zoneNames": zone_names,
                 "announcementChannelId": None,
                 "announcementMessageId": None,
@@ -943,8 +888,6 @@ class SnowroamsCog(commands.Cog):
             note = f"Snowroams started for {duration_minutes} minutes."
             if node_errors:
                 note += f" {spawned_nodes}/{node_amount} node commands were accepted."
-            if node_tracking_failures:
-                note += f" {node_tracking_failures} spawned nodes did not return an ID for automatic cleanup."
             await interaction.edit_original_response(
                 embed=discord.Embed(description=note, color=BRAND_CYAN)
             )
@@ -1011,9 +954,7 @@ class SnowroamsCog(commands.Cog):
                     )
                     return
             gate_count = max(1, len(event_data.get("spawnPoints") or []))
-            spawn_index = (
-                int(participant.get("joinCount", 0)) if participant else len(participants)
-            ) % gate_count
+            spawn_index = _team_spawn_index(event_data, gate_count, str(clan))
             coords = (event_data["spawnPoints"][spawn_index] or {})["coordinates"]
             teleport = await KothRconHelper.teleport_player(server_data, safe_name, coords)
             if not teleport.get("success"):
@@ -1218,55 +1159,31 @@ class SnowroamsCog(commands.Cog):
     @staticmethod
     async def _delete_spawned_nodes(server_data: dict, event_data: dict) -> dict:
         node_count = int(event_data.get("nodesSpawned", 0) or 0)
-        entity_ids = event_data.get("nodeSpawnEntityIds") or []
-        if not entity_ids:
-            entity_ids = [
-                str(position.get("entityId"))
-                for position in (event_data.get("nodeSpawnPositions") or [])
-                if isinstance(position, dict) and position.get("entityId")
-            ]
-        entity_ids = list(dict.fromkeys(str(entity_id) for entity_id in entity_ids))
-        if node_count <= 0:
+        shortname = {"metal": "metal-ore", "sulfur": "sulfur-ore"}.get(
+            str(event_data.get("nodeType", "")).casefold()
+        )
+        if node_count <= 0 or not shortname:
             return {"nodeCleanupStatus": "not_needed"}
-        if not entity_ids:
+        command = f"entity.deleteentity {shortname}"
+        try:
+            result = await KothRconHelper.send_command(server_data, command, 1)
+            if result.get("success"):
+                return {
+                    "nodeCleanupStatus": "sent",
+                    "nodeCleanupCommand": command,
+                    "nodeCleanupCount": node_count,
+                }
             return {
-                "nodeCleanupStatus": "untracked",
-                "nodeCleanupCount": 0,
-                "nodeCleanupUntracked": node_count,
+                "nodeCleanupStatus": "failed",
+                "nodeCleanupCommand": command,
+                "nodeCleanupError": result.get("error") or "RCON did not accept the command",
             }
-
-        removed = 0
-        errors = []
-        for entity_id in entity_ids:
-            if not entity_id.isdigit():
-                errors.append(f"Invalid saved entity ID: {entity_id}")
-                continue
-            try:
-                result = await KothRconHelper.send_command(
-                    server_data, f"debug.deleteentitybyid {entity_id}", 1
-                )
-                if result.get("success"):
-                    removed += 1
-                else:
-                    errors.append(result.get("error") or f"Could not remove entity {entity_id}")
-            except Exception as exc:
-                errors.append(str(exc))
-
-        untracked = max(0, node_count - len(entity_ids))
-        if removed == node_count and not errors and not untracked:
-            status = "removed"
-        elif removed:
-            status = "partial"
-        else:
-            status = "untracked" if untracked and not errors else "failed"
-        result = {
-            "nodeCleanupStatus": status,
-            "nodeCleanupCount": removed,
-            "nodeCleanupUntracked": untracked,
-        }
-        if errors:
-            result["nodeCleanupError"] = "; ".join(errors[:3])
-        return result
+        except Exception as exc:
+            return {
+                "nodeCleanupStatus": "failed",
+                "nodeCleanupCommand": command,
+                "nodeCleanupError": str(exc),
+            }
 
     def _start_timer(self, guild_id: str, server_id: str, ends_at: int) -> None:
         key = f"{guild_id}:{server_id}"
