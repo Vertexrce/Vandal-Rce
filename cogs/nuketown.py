@@ -325,7 +325,8 @@ class NuketownStateManager:
 
     def extract_base_gamertag(self, gamertag: str) -> str:
         clean = gamertag.lower().strip()
-        clean = re.sub(r'\s*\[[^\]]+\]\s*', '', clean).strip()
+        # Replace platform/ID tags with a space so adjacent words do not merge.
+        clean = re.sub(r'\s*\[[^\]]+\]\s*', ' ', clean).strip()
         clean = re.sub(r'\s*\([^)]+\)\s*', '', clean).strip()
         clean = re.sub(r'^\*\s*log:\s*', '', clean)
         clean = re.sub(r'["\']', '', clean)
