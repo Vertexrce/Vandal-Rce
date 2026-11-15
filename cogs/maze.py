@@ -370,6 +370,12 @@ class MazeRconHelper:
                 return {'success': True, 'result': result}
             except Exception as e:
                 last_error = str(e)
+                error_text = str(e).lower()
+                if 'after send' in error_text or 'command was sent' in error_text:
+                    return {
+                        'success': False, 'sent': True, 'uncertain': True,
+                        'error': last_error,
+                    }
             if attempt < attempts:
                 await asyncio.sleep(attempt)
         return {'success': False, 'error': last_error}
@@ -463,7 +469,8 @@ class MazeRconHelper:
 
     @staticmethod
     async def verify_connection(server_data: dict) -> dict:
-        result = await MazeRconHelper.send_command(server_data, 'status', 1)
+        # Match the known-working Nuketown/KOTH connectivity probe.
+        result = await MazeRconHelper.send_command(server_data, 'serverinfo', 1)
         return {'connected': result['success'], 'error': None if result['success'] else result.get('error')}
 
     @staticmethod

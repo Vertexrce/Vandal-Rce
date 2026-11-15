@@ -459,6 +459,12 @@ class KothRconHelper:
                 return {'success': True, 'result': result}
             except Exception as e:
                 last_error = str(e)
+                error_text = str(e).lower()
+                if 'after send' in error_text or 'command was sent' in error_text:
+                    return {
+                        'success': False, 'sent': True, 'uncertain': True,
+                        'error': last_error,
+                    }
             if attempt < attempts:
                 await asyncio.sleep(attempt)
         return {'success': False, 'error': last_error}
