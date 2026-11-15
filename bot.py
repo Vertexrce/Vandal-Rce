@@ -2,7 +2,7 @@
 # Requires: discord.py 2.x, python-dotenv, aiosqlite
 # Project expects:
 # - db.py with DB_PATH
-# - services/rcon.py with RconClient (fallback)
+# - helpers/rcon.py shared RCON adapter and WebSocket command bridge
 # - rcon.py (or rcon package) with connect_rcon, send_server_message, give_kit_to_player
 # - cogs: any .py file placed in the cogs/ folder is loaded automatically
 # All configuration from .env via config.py
@@ -510,113 +510,55 @@ class ServerBot(commands.Bot):
             return False
 
     async def _init_rcon(self) -> bool:
-        """
-        Initialize RCON using connect_rcon from the rcon module.
-        Falls back to services.rcon.RconClient if the rcon module is unavailable.
+        """Attach the project's current helpers.rcon adapter without stale imports.
+
+        The actual WebSocket connection is established by the log listener when
+        available; commands can reuse that socket. Startup does not block on a
+        network probe, so a slow RCON endpoint cannot delay Discord readiness.
         """
         try:
-            from rcon import connect_rcon, send_server_message, give_kit_to_player
+            from helpers.rcon import (
+                create_rcon_connection,
+                get_rcon_connection,
+                is_nitrado_rce_mode,
+                NITRADO_RCE_MESSAGE,
+            )
 
-            if not RCON_HOST:
+            if is_nitrado_rce_mode():
+                self.rcon = None
+                log.warning("[RCON] %s", NITRADO_RCE_MESSAGE)
+                return False
+
+            conn = None
+            if RCON_HOST and RCON_PORT:
+                conn = create_rcon_connection(RCON_HOST, RCON_PORT, RCON_PASSWORD)
+            elif GUILD_ID:
+                server_id = await _resolve_server_id(
+                    int(GUILD_ID), SERVER_NAME, fallback=SERVER_SLUG
+                )
+                conn = await get_rcon_connection(int(GUILD_ID), server_id)
+
+            if conn is None:
+                self.rcon = None
                 log.warning(
-                    "[RCON] RCON_HOST is not set — skipping connect_rcon. "
-                    "Cogs will use their WebSocket fallback for RCON commands."
+                    "[RCON] No compatible RCON credentials found. Set RCON_HOST / "
+                    "RCON_PORT / RCON_PASSWORD or register a server in /game-server."
                 )
                 return False
 
-            log.info("ℹ️ Initializing RCON via connect_rcon...")
-
-            guild_id = str(GUILD_ID) if GUILD_ID else ""
-
-            resolved_server_id = SERVER_SLUG
-            if GUILD_ID and SERVER_NAME:
-                resolved_server_id = await _resolve_server_id(
-                    int(GUILD_ID), SERVER_NAME, fallback=SERVER_SLUG
-                )
-
-            server_cfg = {
-                "serverId": resolved_server_id,
-                "serverName": SERVER_NAME,
-                "rconHost": RCON_HOST,
-                "rconPort": RCON_PORT,
-                "rconPassword": RCON_PASSWORD,
-                "logChannels": {
-                    "killfeedChannel": self.settings_cache.get("killfeed_channel", ""),
-                    "consoleChannel": self.settings_cache.get("console_channel", ""),
-                },
-            }
-
-            conn = await connect_rcon(
-                guild_id=guild_id,
-                server_data=server_cfg,
-                discord_client=self,
-            )
-
             self.rcon = conn
-            self.send_server_message = send_server_message
-            self.give_kit_to_player = give_kit_to_player
-
+            self.send_server_message = None
+            self.give_kit_to_player = None
             log.info(
-                "✅ RCON connected via connect_rcon: %s:%s (server_id=%s)",
-                RCON_HOST, RCON_PORT, resolved_server_id,
+                "[RCON] Adapter ready for %s:%s; commands will reuse the live "
+                "listener socket when one is available.",
+                conn.host, conn.port,
             )
-            return True
-
-        except ImportError:
-            log.warning(
-                "⚠️ rcon module not found — falling back to services.rcon.RconClient. "
-                "Install or place the rcon module alongside bot.py to use connect_rcon."
-            )
-
-        except Exception as e:
-            log.exception("RCON init via connect_rcon failed: %s", e)
-            return False
-
-        try:
-            from services.rcon import RconClient
-            log.info(
-                "ℹ️ Using fallback RCON class from services/rcon.py: %s",
-                getattr(RconClient, "__name__", "RconClient"),
-            )
-
-            rcon_cfg = {
-                "host": RCON_HOST,
-                "port": RCON_PORT,
-                "password": RCON_PASSWORD,
-                "proto": RCON_PROTO,
-            }
-
-            self.rcon = RconClient(rcon_cfg)
-            log.info("✅ RCON init OK (fallback): %s:%s (%s)", RCON_HOST, RCON_PORT, RCON_PROTO)
-
-            for m in ("start", "connect", "open"):
-                fn = getattr(self.rcon, m, None)
-                if callable(fn):
-                    try:
-                        res = fn()
-                        if asyncio.iscoroutine(res):
-                            asyncio.create_task(res)
-                        log.info("✅ RCON background start via method: %s()", m)
-                    except Exception:
-                        pass
-                    break
-
-            try:
-                if hasattr(self.rcon, "add_listener") and callable(getattr(self.rcon, "add_listener")):
-                    gid_for_logs = GUILD_ID or (self.guilds[0].id if self.guilds else 0)
-                    self.rcon.add_listener(
-                        lambda line: self.dispatch("rcon_line", int(gid_for_logs), line)
-                    )
-                    log.info("✅ RCON listener bridge enabled")
-            except Exception as e:
-                log.warning("⚠️ Failed to attach RCON listener bridge: %r", e)
-
             asyncio.create_task(_rcon_health_check(self))
             return True
-
-        except Exception as e:
-            log.exception("RCON fallback init failed: %s", e)
+        except Exception as exc:
             self.rcon = None
+            log.exception("[RCON] Helper adapter initialization failed: %s", exc)
             return False
 
     async def _load_extensions(self) -> bool:
