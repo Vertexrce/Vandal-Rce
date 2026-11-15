@@ -13,17 +13,18 @@ from typing import Callable, List, Optional
 
 log = logging.getLogger("helpers.rcon")
 
-RCON_PROVIDER = os.getenv("RUST_CONSOLE_PROVIDER", "nitrado_rce").strip().lower()
-NITRADO_RCE_MESSAGE = (
-    "This server is configured as Nitrado Rust Console Edition, which this "
-    "project treats as having no supported external RCON command endpoint. "
-    "If your provider supplies a separate compatible WebRCON gateway, set "
-    "RUST_CONSOLE_PROVIDER=other_rcon."
-)
+# Do not infer WebRCON support from the hosting brand. This project has a
+# configured WebSocket endpoint that the log listener can connect to, and
+# that same endpoint must remain available to the command sender. Older builds
+# incorrectly disabled all RCON actions merely because the provider was
+# Nitrado Rust Console Edition.
+RCON_PROVIDER = os.getenv("RUST_CONSOLE_PROVIDER", "auto").strip().lower()
+NITRADO_RCE_MESSAGE = "RCON is disabled by configuration."
 
 
 def is_nitrado_rce_mode() -> bool:
-    return RCON_PROVIDER in {"nitrado", "nitrado_rce", "rce"}
+    """Compatibility shim: never block RCON based only on provider name."""
+    return RCON_PROVIDER in {"disabled", "off", "none"}
 
 
 _console_listeners: List[Callable] = []
