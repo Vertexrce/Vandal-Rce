@@ -939,7 +939,7 @@ class ZorpGroup(app_commands.Group, name=COMMAND_NAME, description="Manage offli
             color=0x2ECC71,
         )
         team_dm.set_image(
-            url="https://images-ext-1.discordapp.net/external/R97xrqIxb6BnlRPtyXlMNfivcmDKi18kzWvS1JFbcts/https/i.imgur.com/Ldc7r85.png"
+            url=""
         )
         team_dm.set_footer(
             text=f"ZORP - Get Offline Protection - {srv['name']}"
