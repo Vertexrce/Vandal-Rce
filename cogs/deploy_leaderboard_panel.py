@@ -24,7 +24,7 @@ from discord.ext import commands
 
 from db import DB_PATH
 
-BRAND    = 0xFF2400
+BRAND    = 0x8F00FF
 GIF_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "raze-r.gif")
 
 EVENT_TYPES = [
@@ -187,7 +187,7 @@ class _LeaderboardPanelButton(discord.ui.Button):
     def __init__(self, cog: "DeployLeaderboardPanelCog", server_name: str):
         super().__init__(
             custom_id=f"lb_panel_btn_{_enc(server_name)}",
-            label="Vandal Events",
+            label="Twix Events",
             style=discord.ButtonStyle.primary,
             emoji="🏆",
         )
