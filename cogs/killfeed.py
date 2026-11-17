@@ -47,7 +47,7 @@ log = logging.getLogger("killfeed")
 
 # ── Constants ──────────────────────────────────────────────────────────────────
 
-EMBED_COLOR_NPC = 0xE67E22
+EMBED_COLOR_NPC = 0x8F00FF
 
 KILL_SCORE_PER_KILL  = 0.45
 MULT_STEP            = 0.10
