@@ -374,7 +374,7 @@ def _build_command_log_embed(
 ) -> discord.Embed:
     embed = discord.Embed(
         title="📋 Command Used" if success else "⚠️ Command Failed",
-        color=THEME_COLOR if success else 0xFF0000,
+        color=THEME_COLOR if success else 0x8F00FF,
         timestamp=datetime.now(timezone.utc),
     )
     embed.add_field(name="User", value=f"{user.mention} (`{user.id}`)", inline=True)
