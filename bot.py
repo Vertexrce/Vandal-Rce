@@ -918,12 +918,6 @@ async def main():
     setup_async_error_handlers()
 
     bot = ServerBot()
-    from web_api import start_web_api, stop_web_api
-    web_api_runner = None
-    try:
-        web_api_runner = await start_web_api(bot)
-    except Exception as e:
-        log.exception("Website bridge failed to start; the Discord bot will continue: %s", e)
 
     async def on_startup_complete(results):
         if all(results.values()):
@@ -942,7 +936,6 @@ async def main():
     except Exception as e:
         log.critical(f"❌ Fatal error: {e}", exc_info=e)
     finally:
-        await stop_web_api(web_api_runner)
         log.info("🛑 Bot cleanup complete")
 
 
