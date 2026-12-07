@@ -26,10 +26,10 @@ from discord.ext import commands
 
 from db import DB_PATH
 
-THEME_COLOR  = 0x8F00FF
+THEME_COLOR  = 0xCC5500
 THUMB_ERROR  = ""
 _domain      = os.getenv("REPLIT_DEV_DOMAIN", "")
-THUMB_OK     = f"https://{_domain}/api/assets/ruin-rce.gif" if _domain else ""
+THUMB_OK     = f"https://{_domain}/api/assets/ruin-rce.gif" if _domain else "https://cdn.discordapp.com/attachments/1510091748909781057/1579630886608183316/7021A563-14F9-4AD3-A07F-D5BCA730D7C7.gif?ex=6b188967&is=6b1737e7&hm=2de4ba8028afac2eba07ddea713baba7a0383f83de35d68ee3818a1b1b80900b"
 
 
 # ── Server key encode / decode ────────────────────────────────────────────────
