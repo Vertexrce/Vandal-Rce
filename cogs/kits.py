@@ -38,9 +38,9 @@ log = logging.getLogger("kits")
 
 # ── Brand constants ───────────────────────────────────────────────────────────
 
-BRAND_COLOR   = 0x8F00FF
-SUCCESS_COLOR = 0x8F00FF
-ERROR_COLOR   = 0x8F00FF
+BRAND_COLOR   = 0xCC5500
+SUCCESS_COLOR = 0xCC5500
+ERROR_COLOR   = 0xCC5500
 KIT_ANNOUNCEMENT_DELAY_SECONDS = 3
 DUPLICATE_CLAIM_GRACE_MS = 30_000
 
