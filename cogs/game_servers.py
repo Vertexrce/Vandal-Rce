@@ -37,10 +37,10 @@ from helpers.rcon import (
     get_known_rcon_url, send_via_listener_socket,
 )
 
-THEME_COLOR  = 0xFFFFFF
+THEME_COLOR  = 0xCC5500
 THUMB_ERROR  = "https://imgur.com/a/WZatroJ#w36urf3"
 _domain      = os.getenv("REPLIT_DEV_DOMAIN", "")
-THUMB_OK     = f"https://{_domain}/api/assets/ruin-rce.gif" if _domain else "https://imgur.com/a/WZatroJ#w36urf3"
+THUMB_OK     = f"https://{_domain}/api/assets/ruin-rce.gif" if _domain else "https://cdn.discordapp.com/attachments/1510091748909781057/1579630886608183316/7021A563-14F9-4AD3-A07F-D5BCA730D7C7.gif?ex=6b188967&is=6b1737e7&hm=2de4ba8028afac2eba07ddea713baba7a0383f83de35d68ee3818a1b1b80900b"
 
 VALID_EVENT_TYPES = ("koth", "nuke")
 
