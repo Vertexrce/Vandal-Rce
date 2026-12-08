@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import asynccontextmanager
 from typing import Optional
 
 import aiosqlite
@@ -38,27 +39,37 @@ def emb(title: str, description: str = "") -> discord.Embed:
     return discord.Embed(title=title, description=description, color=COLOR, timestamp=discord.utils.utcnow())
 
 
+@asynccontextmanager
 async def db_connect():
+    """Yield one started aiosqlite connection and always close it safely.
+
+    Do not await the returned connection a second time: aiosqlite starts its
+    worker thread on the first await, and re-awaiting it raises
+    RuntimeError("threads can only be started once").
+    """
     db = await aiosqlite.connect(DB_PATH)
     db.row_factory = aiosqlite.Row
-    await db.execute("PRAGMA foreign_keys=ON")
-    return db
+    try:
+        await db.execute("PRAGMA foreign_keys=ON")
+        yield db
+    finally:
+        await db.close()
 
 
 async def one(sql, params=()):
-    async with await db_connect() as db:
+    async with db_connect() as db:
         cur = await db.execute(sql, params)
         return await cur.fetchone()
 
 
 async def all_(sql, params=()):
-    async with await db_connect() as db:
+    async with db_connect() as db:
         cur = await db.execute(sql, params)
         return await cur.fetchall()
 
 
 async def init_db():
-    async with await db_connect() as db:
+    async with db_connect() as db:
         await db.executescript("""
         CREATE TABLE IF NOT EXISTS economy_server_balances(
             guild_id INTEGER NOT NULL, server_id TEXT NOT NULL, user_id INTEGER NOT NULL,
@@ -120,7 +131,7 @@ async def get_balance(gid: int, sid: str, uid: int) -> int:
 
 
 async def change_balance(gid: int, sid: str, uid: int, delta: int):
-    async with await db_connect() as db:
+    async with db_connect() as db:
         await db.execute("BEGIN IMMEDIATE")
         row = await (await db.execute("SELECT balance FROM economy_server_balances WHERE guild_id=? AND server_id=? AND user_id=?", (gid,sid,uid))).fetchone()
         old = int(row['balance']) if row else 0
@@ -180,7 +191,7 @@ async def deliver_item(bot: commands.Bot, gid: int, sid: str, uid: int, order_id
             return False, "No compatible command connection is available. Your kit order remains pending."
         try:
             await rcon.send_command(f'kit givetoplayer "{kit_name}" "{tag}"', timeout=10.0)
-            async with await db_connect() as db:
+            async with db_connect() as db:
                 await db.execute("DELETE FROM eco_orders WHERE id=?", (order_id,)); await db.commit()
             return True, f"Delivered kit **{kit_name}** to **{tag}**."
         except Exception as exc:
@@ -196,7 +207,7 @@ async def deliver_item(bot: commands.Bot, gid: int, sid: str, uid: int, order_id
     try:
         # Same delivery command used by the supplied legacy economy module.
         await rcon.send_command(f"inventory.giveto {tag} {order['shortname']} {int(order['amount'])}", timeout=8.0)
-        async with await db_connect() as db:
+        async with db_connect() as db:
             await db.execute("DELETE FROM eco_orders WHERE id=?", (order_id,))
             await db.commit()
         return True, f"Delivered **{int(order['amount'])}x {order['product_name']}** to **{tag}**."
@@ -274,7 +285,7 @@ class CartView(discord.ui.View):
         total = int(self.product['price'])*self.quantity
         amount = int(self.product['quantity'])*self.quantity
         try:
-            async with await db_connect() as db:
+            async with db_connect() as db:
                 await db.execute("BEGIN IMMEDIATE")
                 row = await (await db.execute("SELECT balance FROM economy_server_balances WHERE guild_id=? AND server_id=? AND user_id=?",(self.gid,self.sid,self.uid))).fetchone()
                 old = int(row['balance']) if row else 0
@@ -350,7 +361,7 @@ class EconomyCog(commands.Cog):
     async def daily(self,inter:discord.Interaction,server:str):
         gid,uid=inter.guild.id,inter.user.id; now=int(time.time())
         if not await linked_gamertag(gid,server,uid): return await inter.response.send_message("Link your in-game name with /link first.",ephemeral=True)
-        async with await db_connect() as db:
+        async with db_connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             row=await (await db.execute("SELECT last_claim FROM eco_daily_claims WHERE guild_id=? AND server_id=? AND user_id=?",(gid,server,uid))).fetchone()
             last=int(row['last_claim']) if row else 0
@@ -417,7 +428,7 @@ class EconomyCog(commands.Cog):
     async def sub_points_server(self,inter:discord.Interaction,amount:app_commands.Range[int,1,1000000000],server:str):
         if not await admin_allowed(inter): return await inter.response.send_message("Admin role required.",ephemeral=True)
         rows=await all_("SELECT user_id,balance FROM economy_server_balances WHERE guild_id=? AND server_id=?",(inter.guild.id,server)); count=0
-        async with await db_connect() as db:
+        async with db_connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             for r in rows:
                 new=max(0,int(r['balance'])-amount)
@@ -446,7 +457,7 @@ class EconomyCog(commands.Cog):
     async def admin_shop_add_category(self,inter:discord.Interaction,name:str,server:str):
         if not await admin_allowed(inter): return await inter.response.send_message("Admin role required.",ephemeral=True)
         try:
-            async with await db_connect() as db: await db.execute("INSERT INTO eco_categories(guild_id,server_id,name) VALUES(?,?,?)",(inter.guild.id,server,name.strip())); await db.commit()
+            async with db_connect() as db: await db.execute("INSERT INTO eco_categories(guild_id,server_id,name) VALUES(?,?,?)",(inter.guild.id,server,name.strip())); await db.commit()
         except aiosqlite.IntegrityError: return await inter.response.send_message("That category already exists.",ephemeral=True)
         await inter.response.send_message(f"Created **{name}** on **{await server_name(inter.guild.id,server)}**.",ephemeral=True)
 
@@ -456,7 +467,7 @@ class EconomyCog(commands.Cog):
         if not await admin_allowed(inter): return await inter.response.send_message("Admin role required.",ephemeral=True)
         parent=await one("SELECT id FROM eco_categories WHERE guild_id=? AND server_id=? AND LOWER(name)=LOWER(?)",(inter.guild.id,server,category))
         if not parent: return await inter.response.send_message("Parent category not found.",ephemeral=True)
-        async with await db_connect() as db: await db.execute("INSERT INTO eco_categories(guild_id,server_id,name,parent_id) VALUES(?,?,?,?)",(inter.guild.id,server,name.strip(),parent['id'])); await db.commit()
+        async with db_connect() as db: await db.execute("INSERT INTO eco_categories(guild_id,server_id,name,parent_id) VALUES(?,?,?,?)",(inter.guild.id,server,name.strip(),parent['id'])); await db.commit()
         await inter.response.send_message(f"Created subcategory **{name}** under **{category}**.",ephemeral=True)
 
     @app_commands.command(name="admin-shop-add-item",description="Add a Rust item to a selected server shop")
@@ -467,7 +478,7 @@ class EconomyCog(commands.Cog):
         if shortname not in ITEMS: return await inter.response.send_message("That shortname isn't in the verified starter catalog. Verify the Rust Console Edition shortname before adding it.",ephemeral=True)
         cat=await one("SELECT id FROM eco_categories WHERE guild_id=? AND server_id=? AND LOWER(name)=LOWER(?)",(inter.guild.id,server,category))
         if not cat: return await inter.response.send_message("Category not found.",ephemeral=True)
-        async with await db_connect() as db: await db.execute("INSERT INTO eco_products(guild_id,server_id,category_id,name,shortname,price,quantity,product_type) VALUES(?,?,?,?,?,?,?,'item')",(inter.guild.id,server,cat['id'],name,shortname,price,quantity)); await db.commit()
+        async with db_connect() as db: await db.execute("INSERT INTO eco_products(guild_id,server_id,category_id,name,shortname,price,quantity,product_type) VALUES(?,?,?,?,?,?,?,'item')",(inter.guild.id,server,cat['id'],name,shortname,price,quantity)); await db.commit()
         await inter.response.send_message(f"Added **{quantity}x {name}** (`{shortname}`) for **{price:,} {await currency(inter.guild.id,server)}**.",ephemeral=True)
 
     @app_commands.command(name="admin-shop-add-kit",description="Add a kit already configured in Kit Manager to the shop")
@@ -478,14 +489,14 @@ class EconomyCog(commands.Cog):
         if not kit: return await inter.response.send_message("That kit isn't configured in Kit Manager for this server. Configure it there first.",ephemeral=True)
         cat=await one("SELECT id FROM eco_categories WHERE guild_id=? AND server_id=? AND LOWER(name)=LOWER(?)",(inter.guild.id,server,category))
         if not cat: return await inter.response.send_message("Category not found.",ephemeral=True)
-        async with await db_connect() as db: await db.execute("INSERT INTO eco_products(guild_id,server_id,category_id,name,shortname,price,quantity,product_type) VALUES(?,?,?,?,?,?,1,'kit')",(inter.guild.id,server,cat['id'],kit['kit_name'],f"kit:{kit['kit_name']}",price)); await db.commit()
+        async with db_connect() as db: await db.execute("INSERT INTO eco_products(guild_id,server_id,category_id,name,shortname,price,quantity,product_type) VALUES(?,?,?,?,?,?,1,'kit')",(inter.guild.id,server,cat['id'],kit['kit_name'],f"kit:{kit['kit_name']}",price)); await db.commit()
         await inter.response.send_message(f"Added configured kit **{kit['kit_name']}** to the shop. Kit redemption uses the Kit Manager's configured trigger.",ephemeral=True)
 
     @app_commands.command(name="admin-shop-edit-product",description="Edit a shop product's price or quantity")
     @app_commands.autocomplete(server=server_autocomplete)
     async def admin_shop_edit_product(self,inter:discord.Interaction,product:str,price:app_commands.Range[int,1,1000000000],quantity:app_commands.Range[int,1,10000],server:str):
         if not await admin_allowed(inter): return await inter.response.send_message("Admin role required.",ephemeral=True)
-        async with await db_connect() as db:
+        async with db_connect() as db:
             cur=await db.execute("UPDATE eco_products SET price=?,quantity=? WHERE guild_id=? AND server_id=? AND LOWER(name)=LOWER(?)",(price,quantity,inter.guild.id,server,product)); await db.commit()
         await inter.response.send_message("Product updated." if cur.rowcount else "Product not found.",ephemeral=True)
 
@@ -493,7 +504,7 @@ class EconomyCog(commands.Cog):
     @app_commands.autocomplete(server=server_autocomplete)
     async def admin_shop_remove_product(self,inter:discord.Interaction,product:str,server:str):
         if not await admin_allowed(inter): return await inter.response.send_message("Admin role required.",ephemeral=True)
-        async with await db_connect() as db: cur=await db.execute("DELETE FROM eco_products WHERE guild_id=? AND server_id=? AND LOWER(name)=LOWER(?)",(inter.guild.id,server,product)); await db.commit()
+        async with db_connect() as db: cur=await db.execute("DELETE FROM eco_products WHERE guild_id=? AND server_id=? AND LOWER(name)=LOWER(?)",(inter.guild.id,server,product)); await db.commit()
         await inter.response.send_message("Product removed." if cur.rowcount else "Product not found.",ephemeral=True)
 
     @app_commands.command(name="admin-shop-remove-category",description="Remove a category and its products")
@@ -502,7 +513,7 @@ class EconomyCog(commands.Cog):
         if not await admin_allowed(inter): return await inter.response.send_message("Admin role required.",ephemeral=True)
         cat=await one("SELECT id FROM eco_categories WHERE guild_id=? AND server_id=? AND LOWER(name)=LOWER(?)",(inter.guild.id,server,category))
         if not cat: return await inter.response.send_message("Category not found.",ephemeral=True)
-        async with await db_connect() as db:
+        async with db_connect() as db:
             await db.execute("DELETE FROM eco_products WHERE category_id=?",(cat['id'],)); await db.execute("DELETE FROM eco_categories WHERE id=? OR parent_id=?",(cat['id'],cat['id'])); await db.commit()
         await inter.response.send_message("Category and its products removed.",ephemeral=True)
 
@@ -510,21 +521,21 @@ class EconomyCog(commands.Cog):
     @app_commands.autocomplete(server=server_autocomplete)
     async def admin_shop_rename_category(self,inter:discord.Interaction,category:str,new_name:str,server:str):
         if not await admin_allowed(inter): return await inter.response.send_message("Admin role required.",ephemeral=True)
-        async with await db_connect() as db: cur=await db.execute("UPDATE eco_categories SET name=? WHERE guild_id=? AND server_id=? AND LOWER(name)=LOWER(?)",(new_name,inter.guild.id,server,category)); await db.commit()
+        async with db_connect() as db: cur=await db.execute("UPDATE eco_categories SET name=? WHERE guild_id=? AND server_id=? AND LOWER(name)=LOWER(?)",(new_name,inter.guild.id,server,category)); await db.commit()
         await inter.response.send_message("Category renamed." if cur.rowcount else "Category not found.",ephemeral=True)
 
     @app_commands.command(name="admin-shop-wipe-shop",description="Clear all products and categories from a selected server shop")
     @app_commands.autocomplete(server=server_autocomplete)
     async def admin_shop_wipe_shop(self,inter:discord.Interaction,server:str):
         if not await admin_allowed(inter): return await inter.response.send_message("Admin role required.",ephemeral=True)
-        async with await db_connect() as db:
+        async with db_connect() as db:
             await db.execute("DELETE FROM eco_products WHERE guild_id=? AND server_id=?",(inter.guild.id,server)); await db.execute("DELETE FROM eco_categories WHERE guild_id=? AND server_id=?",(inter.guild.id,server)); await db.commit()
         await inter.response.send_message(f"Shop wiped for **{await server_name(inter.guild.id,server)}**.",ephemeral=True)
 
     @app_commands.command(name="admin-shop-set-role",description="Choose the role allowed to manage economy commands")
     async def admin_shop_set_role(self,inter:discord.Interaction,role:discord.Role):
         if not inter.guild or not inter.user.guild_permissions.administrator: return await inter.response.send_message("Only a Discord administrator can set this role.",ephemeral=True)
-        async with await db_connect() as db: await db.execute("INSERT INTO eco_admin_roles(guild_id,role_id) VALUES(?,?) ON CONFLICT(guild_id) DO UPDATE SET role_id=excluded.role_id",(inter.guild.id,role.id)); await db.commit()
+        async with db_connect() as db: await db.execute("INSERT INTO eco_admin_roles(guild_id,role_id) VALUES(?,?) ON CONFLICT(guild_id) DO UPDATE SET role_id=excluded.role_id",(inter.guild.id,role.id)); await db.commit()
         await inter.response.send_message(f"{role.mention} can now use the economy admin commands.",ephemeral=True)
 
     @app_commands.command(name="shop",description="Open the shop for a selected game server")
@@ -558,7 +569,7 @@ class EconomyCog(commands.Cog):
         if not await admin_allowed(inter): return await inter.response.send_message("Admin role required.",ephemeral=True)
         command=command.strip()
         if not command or len(command)>180: return await inter.response.send_message("Enter a valid server plugin command (1–180 characters).",ephemeral=True)
-        async with await db_connect() as db:
+        async with db_connect() as db:
             await db.execute("INSERT INTO economy_server_settings(guild_id,server_id,key,value) VALUES(?,?,?,?) ON CONFLICT(guild_id,server_id,key) DO UPDATE SET value=excluded.value",(inter.guild.id,server,'nuke_command',command)); await db.commit()
         await inter.response.send_message(f"Nuke event command saved for **{await server_name(inter.guild.id,server)}**.",ephemeral=True)
 
@@ -592,7 +603,7 @@ class EconomyCog(commands.Cog):
     @app_commands.autocomplete(server=server_autocomplete)
     async def set_daily(self,inter:discord.Interaction,server:str,amount:app_commands.Range[int,1,1000000000]):
         if not await admin_allowed(inter): return await inter.response.send_message("Admin role required.",ephemeral=True)
-        async with await db_connect() as db: await db.execute("INSERT INTO economy_server_settings VALUES(?,?,?,?) ON CONFLICT(guild_id,server_id,key) DO UPDATE SET value=excluded.value",(inter.guild.id,server,'daily_amount',str(amount))); await db.commit()
+        async with db_connect() as db: await db.execute("INSERT INTO economy_server_settings VALUES(?,?,?,?) ON CONFLICT(guild_id,server_id,key) DO UPDATE SET value=excluded.value",(inter.guild.id,server,'daily_amount',str(amount))); await db.commit()
         await inter.response.send_message(f"Daily reward set to **{amount:,}** for **{await server_name(inter.guild.id,server)}**.",ephemeral=True)
 
 
@@ -600,7 +611,7 @@ class NukeClaimView(discord.ui.View):
     def __init__(self,gid,sid,drop_id,amount): super().__init__(timeout=300); self.gid,self.sid,self.drop_id,self.amount=gid,sid,drop_id,amount
     @discord.ui.button(label="Claim Drop",style=discord.ButtonStyle.success,emoji="☢️")
     async def claim(self,inter,button):
-        async with await db_connect() as db:
+        async with db_connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             row=await (await db.execute("SELECT claimed_by FROM eco_nuke_drops WHERE id=?",(self.drop_id,))).fetchone()
             if not row or row['claimed_by'] is not None:
