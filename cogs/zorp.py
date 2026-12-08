@@ -1404,18 +1404,26 @@ class ZorpCog(commands.Cog):
                 pass
 
     async def _send_log(self, server_id: str, content: str) -> None:
-        # Resolve human-readable server name for display instead of raw server_id
+        # Resolve the configured game-server name. get_server_by_id returns an
+        # aiosqlite.Row, so use indexed access rather than dict.get().
+        srv_name = ""
         try:
             srv = await get_server_by_id(server_id)
-            srv_name = (
-                srv.get("name") or srv.get("server_name") or
-                srv.get("display_name") or srv.get("label") or ""
-            ) if srv else ""
-            if not srv_name:
-                srv_name = server_id
+            if srv:
+                for field in ("name", "server_name", "display_name", "label"):
+                    try:
+                        value = srv[field]
+                    except (KeyError, IndexError, TypeError):
+                        value = None
+                    if value:
+                        srv_name = str(value).strip()
+                        break
         except Exception:
-            srv_name = server_id
-        display = content.replace(server_id, f"**{srv_name}**")
+            pass
+
+        # Never expose the internal RCON/server identifier in the Discord log.
+        display_name = srv_name or "Configured server"
+        display = content.replace(server_id, f"**{display_name}**")
         for cid in await _run(self._fetch_log_channel_ids, server_id):
             try:
                 ch = self.bot.get_channel(int(cid)) or await self.bot.fetch_channel(int(cid))
