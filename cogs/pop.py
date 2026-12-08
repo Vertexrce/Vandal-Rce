@@ -943,12 +943,11 @@ class PopCog(commands.Cog):
             log.exception("[PopCog] Failed to set presence")
 
     async def _update_status_message(self, s: PopulationState) -> None:
+        """Display live population directly in the configured Discord channel name."""
         if not self.bot.is_ready():
             return
 
-        # Find all guilds that have a status channel set
         async with aiosqlite.connect(DB_PATH) as db:
-            db.row_factory = aiosqlite.Row
             cur = await db.execute(
                 "SELECT guild_id, value FROM settings WHERE key=?",
                 (_CHAN_KEY,),
@@ -956,49 +955,35 @@ class PopCog(commands.Cog):
             rows = await cur.fetchall()
 
         for row in rows:
-            guild_id   = int(row["guild_id"])
-            channel_id = int(row["value"])
-            channel    = self.bot.get_channel(channel_id)
+            try:
+                channel_id = int(row[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+
+            channel = self.bot.get_channel(channel_id)
             if not isinstance(channel, discord.TextChannel):
                 continue
 
-            # Build embed — _build_pop_embed reads builtins.THUMBNAIL_URL at call-time
-            embed  = _build_pop_embed(s, with_gif=True)
-            view   = OnlinePlayersView(server_id=s.server_id)
-            msg_key = f"{guild_id}:{s.server_id}"
-            cached  = self._status_messages.get(msg_key)
+            parts = []
+            for state in self.states.values():
+                slug = re.sub(r"[^a-z0-9]+", "-", state.name.lower()).strip("-")[:24]
+                slug = slug or "server"
+                parts.append(
+                    f"{slug}-{state.current}-{state.maximum}"
+                    if state.online else f"{slug}-offline"
+                )
 
-            if cached is None:
-                # Try to find an existing message in the channel
-                try:
-                    expected = s.name.lower()
-                    async for m in channel.history(limit=50):
-                        if m.author.id == self.bot.user.id and m.embeds:
-                            if (m.embeds[0].title or "").lower() == expected:
-                                cached = m
-                                self._status_messages[msg_key] = m
-                                break
-                except Exception:
-                    pass
+            new_name = "-".join(parts)[:100].strip("-")
+            if not new_name or channel.name == new_name:
+                continue
 
-            if cached is not None:
-                try:
-                    await cached.edit(embed=embed, view=view)
-                    continue
-                except (discord.NotFound, discord.HTTPException):
-                    self._status_messages.pop(msg_key, None)
-                    cached = None
-
-            # Post a new message — only attach the gif if no THUMBNAIL_URL is set
             try:
-                file = _gif() if not _current_thumb() else None
-                if file:
-                    msg = await channel.send(file=file, embed=embed, view=view)
-                else:
-                    msg = await channel.send(embed=embed, view=view)
-                self._status_messages[msg_key] = msg
-            except Exception:
-                log.exception("[PopCog] Failed to post status message in guild %s", guild_id)
+                await channel.edit(name=new_name, reason="Update live game server population")
+                log.info("[PopCog] Updated population channel name to %s", new_name)
+            except discord.Forbidden:
+                log.error("[PopCog] Cannot rename population channel; grant the bot Manage Channels.")
+            except discord.HTTPException:
+                log.exception("[PopCog] Failed to update population channel name")
 
     # ── /pop command ──────────────────────────────────────────────────────────
 
@@ -1018,7 +1003,7 @@ class PopCog(commands.Cog):
         if not self.states:
             return await inter.followup.send(
                 "ℹ️ No game server is configured yet. An administrator can add one with "
-                "**/pop-server add**.",
+                "**/game-server add**.",
                 ephemeral=True,
             )
 
@@ -1063,7 +1048,7 @@ class PopCog(commands.Cog):
         if not self.states:
             return await ctx.send(
                 "ℹ️ No game server is configured yet. An administrator can add one with "
-                "**/pop-server add**."
+                "**/game-server add**."
             )
 
         targets = list(self.states.values())
@@ -1090,27 +1075,6 @@ class PopCog(commands.Cog):
             kwargs["file"] = file
         await ctx.send(**kwargs)
 
-    pop_server = app_commands.Group(
-        name="pop-server",
-        description="Manage servers used by population tracking",
-    )
-
-    @pop_server.command(
-        name="add",
-        description="Add a server for population tracking (admin only)",
-    )
-    async def pop_server_add(self, inter: discord.Interaction) -> None:
-        """Open PopCog's self-contained RCON server modal."""
-        if not inter.guild:
-            return await inter.response.send_message("Server only.", ephemeral=True)
-        if not (
-            isinstance(inter.user, discord.Member)
-            and inter.user.guild_permissions.administrator
-        ):
-            return await inter.response.send_message("❌ Administrator only.", ephemeral=True)
-
-        await inter.response.send_modal(AddPopServerModal(self, inter.guild.id))
-
     # ── /pop-status commands ──────────────────────────────────────────────────
 
     pop_status = app_commands.Group(
@@ -1118,8 +1082,8 @@ class PopCog(commands.Cog):
         description="Configure the live server status embed",
     )
 
-    @pop_status.command(name="setchannel", description="Set the channel for live server status embeds (admin only)")
-    @app_commands.describe(channel="Channel where the live status embed will be posted")
+    @pop_status.command(name="setchannel", description="Choose the channel whose name displays live server population (admin only)")
+    @app_commands.describe(channel="Channel whose name will display the live population")
     async def pop_status_setchannel(self, inter: discord.Interaction, channel: discord.TextChannel) -> None:
         if not inter.guild:
             return await inter.response.send_message("Server only.", ephemeral=True)
@@ -1134,7 +1098,7 @@ class PopCog(commands.Cog):
             self._status_messages.pop(key, None)
 
         await inter.followup.send(
-            f"✅ Live status embeds will be posted in {channel.mention}.\n"
+            f"✅ {channel.mention} will display live population in its channel name.\n"
             f"They'll appear on the next RCON update (within {RCON_REFRESH_SECONDS}s).",
             ephemeral=True,
         )
@@ -1148,7 +1112,7 @@ class PopCog(commands.Cog):
 
         await inter.response.defer(ephemeral=True)
         await self._del_setting(inter.guild.id, _CHAN_KEY)
-        await inter.followup.send("✅ Live status channel removed.", ephemeral=True)
+        await inter.followup.send("✅ Live population channel setting removed.", ephemeral=True)
 
     @pop_status.command(name="post", description="Force-post the status embed now (admin only)")
     async def pop_status_post(self, inter: discord.Interaction) -> None:
@@ -1160,7 +1124,7 @@ class PopCog(commands.Cog):
         await inter.response.defer(ephemeral=True)
         for s in self.states.values():
             await self._push_update(s)
-        await inter.followup.send("✅ Status embeds refreshed.", ephemeral=True)
+        await inter.followup.send("✅ Population channel name refreshed.", ephemeral=True)
 
     # ── Thumbnail management ──────────────────────────────────────────────────
 
@@ -1225,82 +1189,6 @@ class PopCog(commands.Cog):
             await inter.followup.send(msg, ephemeral=True)
         else:
             await inter.response.send_message(msg, ephemeral=True)
-
-
-class AddPopServerModal(discord.ui.Modal, title="Add Population Server"):
-    """Self-contained RCON server form for /pop-server add."""
-
-    def __init__(self, cog: PopCog, guild_id: int) -> None:
-        super().__init__()
-        self.cog = cog
-        self.guild_id = guild_id
-
-        self.server_name = discord.ui.TextInput(
-            label="Server name",
-            placeholder="Example: RAZE Main",
-            max_length=100,
-            required=True,
-        )
-        self.host = discord.ui.TextInput(
-            label="RCON host",
-            placeholder="Example: 127.0.0.1",
-            max_length=255,
-            required=True,
-        )
-        self.port = discord.ui.TextInput(
-            label="RCON port",
-            placeholder="Example: 28016",
-            max_length=5,
-            required=True,
-        )
-        self.password = discord.ui.TextInput(
-            label="RCON password",
-            style=discord.TextStyle.short,
-            max_length=255,
-            required=True,
-        )
-
-        for field in (self.server_name, self.host, self.port, self.password):
-            self.add_item(field)
-
-    async def on_submit(self, inter: discord.Interaction) -> None:
-        name = str(self.server_name.value).strip()
-        host = str(self.host.value).strip()
-        password = str(self.password.value)
-        port_text = str(self.port.value).strip()
-
-        if not name or not host or not password:
-            return await inter.response.send_message(
-                "❌ Server name, RCON host, and password are required.",
-                ephemeral=True,
-            )
-
-        if not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
-            return await inter.response.send_message(
-                "❌ RCON port must be a number from 1 to 65535.",
-                ephemeral=True,
-            )
-
-        try:
-            await self.cog._add_server(
-                guild_id=self.guild_id,
-                name=name,
-                host=host,
-                port=int(port_text),
-                password=password,
-            )
-            await self.cog._reload_servers()
-        except Exception:
-            log.exception("[PopCog] Failed to save server entered through modal")
-            return await inter.response.send_message(
-                "❌ I couldn't save that server. Check the bot logs for details.",
-                ephemeral=True,
-            )
-
-        await inter.response.send_message(
-            f"✅ **{name}** was added. Population tracking will connect shortly.",
-            ephemeral=True,
-        )
 
 
 async def setup(bot: commands.Bot) -> None:

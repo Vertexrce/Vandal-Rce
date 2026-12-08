@@ -38,22 +38,8 @@ except (ImportError, AttributeError):
     )
 
 def _set_safe_thumbnail(embed: discord.Embed) -> None:
-    """Only attach a thumbnail when the configured value is a valid HTTP(S) URL."""
-    value = str(THUMBNAIL_URL or "").strip()
-    try:
-        parsed = urlsplit(value)
-        image_path = (parsed.path or "").lower()
-        direct_image = image_path.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp"))
-        if (
-            parsed.scheme in ("http", "https")
-            and parsed.netloc
-            and parsed.hostname
-            and direct_image
-        ):
-            embed.set_thumbnail(url=value)
-    except (TypeError, ValueError):
-        # A bad optional thumbnail must never prevent the console embed from sending.
-        return
+    """Console embeds omit optional thumbnails to prevent invalid URL payloads."""
+    return
 
 _NO_ROLE_MSG = "You must have the console access role \U0001f511 `console key` to use this command!"
 
