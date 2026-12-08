@@ -397,14 +397,6 @@ def _get_all_tps_sync(server_id: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def _set_tp_weight_sync(tp_id: int, weight: int) -> bool:
-    con = sqlite3.connect(DB_PATH)
-    cur = con.execute("UPDATE tp_points SET weight=? WHERE id=?", (weight, tp_id))
-    con.commit()
-    con.close()
-    return cur.rowcount > 0
-
-
 def _delete_tp_by_id_sync(tp_id: int) -> bool:
     con = sqlite3.connect(DB_PATH)
     cur = con.execute("DELETE FROM tp_points WHERE id=?", (tp_id,))
@@ -1064,23 +1056,8 @@ class TpCog(commands.Cog):
                 f"<color=#FFD700>{secs_left}s</color>.")
             return
 
-        # ── Pick a weighted random variant ────────────────────────────────────
-        # Weight 0 excludes a location; higher values make it proportionally
-        # more likely to be selected. If every location is disabled, do not TP.
-        enabled_variants = [
-            item for item in variants if int(item.get("weight", 1) or 0) > 0
-        ]
-        if not enabled_variants:
-            await _say(srv,
-                f"<b><color=#FFA500>[TP]</color></b> "
-                f"No active locations are configured for {direction}.")
-            return
-
-        tp = random.choices(
-            enabled_variants,
-            weights=[int(item.get("weight", 1) or 0) for item in enabled_variants],
-            k=1,
-        )[0]
+        # Pick one saved location with an even random chance.
+        tp = random.choice(variants)
         x, y, z = tp["x"], tp["y"], tp["z"]
         tp_name = _tp_display_label(tp)
 
@@ -1189,60 +1166,6 @@ class TpCog(commands.Cog):
 
         view = SetTpPanel(srv=srv, server_name=server, direction=direction)
         await inter.response.send_message(embed=embed, view=view, ephemeral=True)
-
-    @tp.command(name="setweight", description="Set how often a TP location is selected (0 disables it)")
-    @app_commands.describe(
-        server="Game server",
-        direction="Direction containing the TP location",
-        variant="Variant number shown by /tp list",
-        weight="Selection weight: 0 disables, 1 is normal, higher is more likely (max 1000)",
-    )
-    @app_commands.autocomplete(server=_server_ac, direction=_direction_ac)
-    async def cmd_setweight(
-        self, inter: discord.Interaction, server: str, direction: str,
-        variant: app_commands.Range[int, 1, 10],
-        weight: app_commands.Range[int, 0, 1000],
-    ) -> None:
-        if not inter.guild:
-            return await inter.response.send_message("Server only.", ephemeral=True)
-        if not _is_admin(inter):
-            return await inter.response.send_message("❌ Admin only.", ephemeral=True)
-
-        direction = direction.upper()
-        if direction not in DIRECTIONS:
-            return await inter.response.send_message(
-                f"❌ Invalid direction **{direction}**.", ephemeral=True
-            )
-
-        srv = await _run(_gs_get_by_name, inter.guild.id, server)
-        if not srv:
-            return await inter.response.send_message(
-                f'❌ No server named "{server}" found.', ephemeral=True
-            )
-
-        variants = await _run(_get_tps_for_direction_sync, str(srv["server_id"]), direction)
-        if variant > len(variants):
-            return await inter.response.send_message(
-                f"❌ Variant **#{variant}** does not exist. "
-                f"There are **{len(variants)}** locations for {direction}.",
-                ephemeral=True,
-            )
-
-        selected = variants[variant - 1]
-        await _run(_set_tp_weight_sync, int(selected["id"]), int(weight))
-        location_name = _tp_display_label(selected)
-        if weight == 0:
-            result = "disabled and will never be selected"
-        elif weight == 1:
-            result = "set to normal selection chance"
-        else:
-            result = f"set to weight **{weight}** (relative selection chance)"
-
-        await inter.response.send_message(
-            f"✅ **{location_name}** (variant #{variant}, {direction}) on **{server}** "
-            f"has been {result}. Use `/tp list` to view all weights.",
-            ephemeral=True,
-        )
 
     @tp.command(name="setlogchannel", description="Set the separate Discord channel for teleport logs")
     @app_commands.describe(channel="Channel where successful and failed teleports will be logged")
@@ -1387,8 +1310,8 @@ class TpCog(commands.Cog):
                 f"**Cooldown:** `{cd_secs}s` per player  •  "
                 f"**Combat Lock:** `{'Off' if cl_secs <= 0 else str(cl_secs) + 's'}` after damage  •  "
                 f"**Countdown:** `{TP_COUNTDOWN_SECS}s` before teleport\n"
-                f"Locations use weighted random selection. **Weight 0 = disabled**; "
-                f"higher weights are selected more often. Maximum **10 locations per direction**. Use `/tp setweight` to change a variant."
+                f"Locations are selected randomly with an equal chance. "
+                f"Maximum **10 locations per direction**."
             ),
             color=EMBED_INFO,
         )
@@ -1405,9 +1328,7 @@ class TpCog(commands.Cog):
             lines = []
             for i, tp in enumerate(variants):
                 name = _tp_display_label(tp)
-                weight = int(tp.get("weight", 1) or 0)
-                weight_text = "DISABLED" if weight <= 0 else f"weight {weight}"
-                lines.append(f"**#{i+1}** {name} — `{weight_text}`")
+                lines.append(f"**#{i+1}** {name}")
                 tp_copy = dict(tp)
                 tp_copy["_var_idx"] = i + 1
                 tagged_tps.append(tp_copy)
