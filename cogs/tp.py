@@ -49,6 +49,7 @@ except ImportError:
 
 COMMAND_SPACING      = 0.04
 RCON_RECONNECT_DELAY = 30.0
+MAX_TP_LOCATIONS_PER_DIRECTION = 10
 COOLDOWN_DEFAULT     = 60    # seconds — per-player TP cooldown
 COMBAT_LOCK_DEFAULT  = 60    # seconds — blocked after taking damage
 TP_COUNTDOWN_SECS    = 5     # seconds of warning before the teleport fires
@@ -334,6 +335,12 @@ def _db_init() -> None:
             )
         """)
 
+    # Add per-location selection weight to existing databases.
+    try:
+        con.execute("ALTER TABLE tp_points ADD COLUMN weight INTEGER NOT NULL DEFAULT 1")
+    except sqlite3.OperationalError:
+        pass  # Column already exists.
+
     con.execute(
         "CREATE INDEX IF NOT EXISTS idx_tp_server_dir ON tp_points (server_id, direction)"
     )
@@ -351,8 +358,12 @@ def _db_init() -> None:
 
 
 def _add_tp_sync(server_id: str, direction: str, label: str, x: float, y: float, z: float) -> int:
-    """Insert a new TP variant. Returns the new row id."""
+    """Insert a new TP variant, enforcing the per-direction location limit."""
     con = sqlite3.connect(DB_PATH)
+    count = con.execute("SELECT COUNT(*) FROM tp_points WHERE server_id=? AND direction=?", (server_id, direction.upper())).fetchone()[0]
+    if count >= MAX_TP_LOCATIONS_PER_DIRECTION:
+        con.close()
+        raise ValueError(f"A maximum of {MAX_TP_LOCATIONS_PER_DIRECTION} locations is allowed for each direction.")
     cur = con.execute(
         "INSERT INTO tp_points (server_id, direction, label, x, y, z) VALUES (?, ?, ?, ?, ?, ?)",
         (server_id, direction.upper(), label, x, y, z),
@@ -384,6 +395,14 @@ def _get_all_tps_sync(server_id: str) -> list[dict]:
     ).fetchall()
     con.close()
     return [dict(r) for r in rows]
+
+
+def _set_tp_weight_sync(tp_id: int, weight: int) -> bool:
+    con = sqlite3.connect(DB_PATH)
+    cur = con.execute("UPDATE tp_points SET weight=? WHERE id=?", (weight, tp_id))
+    con.commit()
+    con.close()
+    return cur.rowcount > 0
 
 
 def _delete_tp_by_id_sync(tp_id: int) -> bool:
@@ -435,6 +454,35 @@ def _set_setting_sync(guild_id: int, key: str, value: int) -> None:
 
 def _tp_display_label(tp: dict) -> str:
     return tp.get("label") or DIRECTION_LABELS.get(tp["direction"], tp["direction"])
+
+
+async def _log_tp_event(bot: commands.Bot, srv: dict, player: str, direction: str, destination: str, status: str, details: str = "") -> None:
+    """Send a teleport result to this guild's separately configured TP log channel."""
+    try:
+        guild_id = int(srv.get("guild_id") or 0)
+        channel_id = await _run(_get_setting_sync, guild_id, "tp_log_channel", 0)
+        if not channel_id:
+            return
+        guild = bot.get_guild(guild_id)
+        channel = guild.get_channel(channel_id) if guild else None
+        if channel is None and guild:
+            try:
+                channel = await guild.fetch_channel(channel_id)
+            except Exception:
+                return
+        if channel is None or not hasattr(channel, "send"):
+            return
+        color = EMBED_OK if status.lower() == "success" else EMBED_ERR
+        embed = discord.Embed(title=f"TP {status.title()}", color=color, timestamp=discord.utils.utcnow())
+        embed.add_field(name="Player", value=player[:100], inline=True)
+        embed.add_field(name="Server", value=str(srv.get("name") or srv.get("server_name") or srv.get("server_id") or "Unknown"), inline=True)
+        embed.add_field(name="Direction", value=direction, inline=True)
+        embed.add_field(name="Destination", value=destination[:100], inline=True)
+        if details:
+            embed.add_field(name="Details", value=details[:900], inline=False)
+        await channel.send(embed=embed)
+    except Exception:
+        log.exception("[TP] Could not write TP log")
 
 
 # ── Autocomplete ──────────────────────────────────────────────────────────────
@@ -500,7 +548,10 @@ class GetNameOnlyModal(discord.ui.Modal, title="Add TP Location"):
         x, y, z   = coords["x"], coords["y"], coords["z"]
         server_id = str(self._srv["server_id"])
 
-        row_id    = await _run(_add_tp_sync, server_id, self._direction, label, x, y, z)
+        try:
+            row_id = await _run(_add_tp_sync, server_id, self._direction, label, x, y, z)
+        except ValueError as exc:
+            return await inter.followup.send(f"❌ {exc}", ephemeral=True)
         variants  = await _run(_get_tps_for_direction_sync, server_id, self._direction)
         var_count = len(variants)
 
@@ -579,7 +630,10 @@ class GetPosAndNameModal(discord.ui.Modal, title="Add TP Location"):
         x, y, z   = coords["x"], coords["y"], coords["z"]
         server_id = str(self._srv["server_id"])
 
-        row_id    = await _run(_add_tp_sync, server_id, self._direction, label, x, y, z)
+        try:
+            row_id = await _run(_add_tp_sync, server_id, self._direction, label, x, y, z)
+        except ValueError as exc:
+            return await inter.followup.send(f"❌ {exc}", ephemeral=True)
         variants  = await _run(_get_tps_for_direction_sync, server_id, self._direction)
         var_count = len(variants)
 
@@ -1010,8 +1064,23 @@ class TpCog(commands.Cog):
                 f"<color=#FFD700>{secs_left}s</color>.")
             return
 
-        # ── Pick a random variant ─────────────────────────────────────────────
-        tp      = random.choice(variants)
+        # ── Pick a weighted random variant ────────────────────────────────────
+        # Weight 0 excludes a location; higher values make it proportionally
+        # more likely to be selected. If every location is disabled, do not TP.
+        enabled_variants = [
+            item for item in variants if int(item.get("weight", 1) or 0) > 0
+        ]
+        if not enabled_variants:
+            await _say(srv,
+                f"<b><color=#FFA500>[TP]</color></b> "
+                f"No active locations are configured for {direction}.")
+            return
+
+        tp = random.choices(
+            enabled_variants,
+            weights=[int(item.get("weight", 1) or 0) for item in enabled_variants],
+            k=1,
+        )[0]
         x, y, z = tp["x"], tp["y"], tp["z"]
         tp_name = _tp_display_label(tp)
 
@@ -1034,12 +1103,13 @@ class TpCog(commands.Cog):
         # Detect failure keywords in the RCON response
         _FAIL = ("error", "unknown", "invalid", "not found", "couldn't", "failed", "no player")
         result_l = (result or "").lower()
-        if result_l and any(kw in result_l for kw in _FAIL):
+        if not result_l or any(kw in result_l for kw in _FAIL):
             await asyncio.sleep(COMMAND_SPACING)
             await _say(srv,
                 f"<b><color=#FFA500>[TP]</color></b> "
                 f"<color=#FF0000>Teleport failed for {player} — "
                 f"check the server console.</color>")
+            await _log_tp_event(self.bot, srv, player, direction, tp_name, "failed", result or "RCON returned an empty response")
             return
 
         await asyncio.sleep(COMMAND_SPACING)
@@ -1047,6 +1117,7 @@ class TpCog(commands.Cog):
             f"<b><color=#FFA500>[TP]</color></b> "
             f"<color=#00BFFF>{player}</color> — "
             f"Teleported to <color=#FFD700>{tp_name}</color>!")
+        await _log_tp_event(self.bot, srv, player, direction, tp_name, "success", f"Coordinates: {x:.2f}, {y:.2f}, {z:.2f}")
 
     # ── Slash commands ────────────────────────────────────────────────────────
 
@@ -1118,6 +1189,70 @@ class TpCog(commands.Cog):
 
         view = SetTpPanel(srv=srv, server_name=server, direction=direction)
         await inter.response.send_message(embed=embed, view=view, ephemeral=True)
+
+    @tp.command(name="setweight", description="Set how often a TP location is selected (0 disables it)")
+    @app_commands.describe(
+        server="Game server",
+        direction="Direction containing the TP location",
+        variant="Variant number shown by /tp list",
+        weight="Selection weight: 0 disables, 1 is normal, higher is more likely (max 1000)",
+    )
+    @app_commands.autocomplete(server=_server_ac, direction=_direction_ac)
+    async def cmd_setweight(
+        self, inter: discord.Interaction, server: str, direction: str,
+        variant: app_commands.Range[int, 1, 10],
+        weight: app_commands.Range[int, 0, 1000],
+    ) -> None:
+        if not inter.guild:
+            return await inter.response.send_message("Server only.", ephemeral=True)
+        if not _is_admin(inter):
+            return await inter.response.send_message("❌ Admin only.", ephemeral=True)
+
+        direction = direction.upper()
+        if direction not in DIRECTIONS:
+            return await inter.response.send_message(
+                f"❌ Invalid direction **{direction}**.", ephemeral=True
+            )
+
+        srv = await _run(_gs_get_by_name, inter.guild.id, server)
+        if not srv:
+            return await inter.response.send_message(
+                f'❌ No server named "{server}" found.', ephemeral=True
+            )
+
+        variants = await _run(_get_tps_for_direction_sync, str(srv["server_id"]), direction)
+        if variant > len(variants):
+            return await inter.response.send_message(
+                f"❌ Variant **#{variant}** does not exist. "
+                f"There are **{len(variants)}** locations for {direction}.",
+                ephemeral=True,
+            )
+
+        selected = variants[variant - 1]
+        await _run(_set_tp_weight_sync, int(selected["id"]), int(weight))
+        location_name = _tp_display_label(selected)
+        if weight == 0:
+            result = "disabled and will never be selected"
+        elif weight == 1:
+            result = "set to normal selection chance"
+        else:
+            result = f"set to weight **{weight}** (relative selection chance)"
+
+        await inter.response.send_message(
+            f"✅ **{location_name}** (variant #{variant}, {direction}) on **{server}** "
+            f"has been {result}. Use `/tp list` to view all weights.",
+            ephemeral=True,
+        )
+
+    @tp.command(name="setlogchannel", description="Set the separate Discord channel for teleport logs")
+    @app_commands.describe(channel="Channel where successful and failed teleports will be logged")
+    async def cmd_setlogchannel(self, inter: discord.Interaction, channel: discord.TextChannel) -> None:
+        if not inter.guild:
+            return await inter.response.send_message("Server only.", ephemeral=True)
+        if not _is_admin(inter):
+            return await inter.response.send_message("❌ Admin only.", ephemeral=True)
+        await _run(_set_setting_sync, inter.guild.id, "tp_log_channel", channel.id)
+        await inter.response.send_message(f"✅ TP logs will be sent to {channel.mention}. This is separate from your other bot logs.", ephemeral=True)
 
     @tp.command(name="setcooldown", description="Set TP cooldown between uses per player (admin only)")
     @app_commands.describe(seconds="Seconds between teleports per player (0 = no cooldown)")
@@ -1252,7 +1387,8 @@ class TpCog(commands.Cog):
                 f"**Cooldown:** `{cd_secs}s` per player  •  "
                 f"**Combat Lock:** `{'Off' if cl_secs <= 0 else str(cl_secs) + 's'}` after damage  •  "
                 f"**Countdown:** `{TP_COUNTDOWN_SECS}s` before teleport\n"
-                f"When multiple locations exist for a direction, one is chosen **at random**."
+                f"Locations use weighted random selection. **Weight 0 = disabled**; "
+                f"higher weights are selected more often. Maximum **10 locations per direction**. Use `/tp setweight` to change a variant."
             ),
             color=EMBED_INFO,
         )
@@ -1269,7 +1405,9 @@ class TpCog(commands.Cog):
             lines = []
             for i, tp in enumerate(variants):
                 name = _tp_display_label(tp)
-                lines.append(f"**#{i+1}** {name}")
+                weight = int(tp.get("weight", 1) or 0)
+                weight_text = "DISABLED" if weight <= 0 else f"weight {weight}"
+                lines.append(f"**#{i+1}** {name} — `{weight_text}`")
                 tp_copy = dict(tp)
                 tp_copy["_var_idx"] = i + 1
                 tagged_tps.append(tp_copy)
