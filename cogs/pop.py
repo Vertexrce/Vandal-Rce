@@ -969,7 +969,7 @@ class PopCog(commands.Cog):
             online_states = [state for state in self.states.values() if state.online]
             players = sum(max(0, int(state.current)) for state in online_states)
             queued = sum(max(0, int(state.queued)) for state in online_states)
-            new_name = f"👥{players}⌛{queued} - Population"
+            new_name = f"👥{players}⌛{queued} "
             if not new_name or channel.name == new_name:
                 continue
 
