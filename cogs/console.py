@@ -34,7 +34,7 @@ except (ImportError, AttributeError):
     THUMBNAIL_URL = (
         f"https://{_domain}/api/assets/vandal6x.png"
         if _domain
-        else "https://imgur.com/a/WZatroJ#w36urf3"
+        else ""
     )
 
 def _set_safe_thumbnail(embed: discord.Embed) -> None:
@@ -42,7 +42,14 @@ def _set_safe_thumbnail(embed: discord.Embed) -> None:
     value = str(THUMBNAIL_URL or "").strip()
     try:
         parsed = urlsplit(value)
-        if parsed.scheme in ("http", "https") and parsed.netloc and parsed.hostname:
+        image_path = (parsed.path or "").lower()
+        direct_image = image_path.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp"))
+        if (
+            parsed.scheme in ("http", "https")
+            and parsed.netloc
+            and parsed.hostname
+            and direct_image
+        ):
             embed.set_thumbnail(url=value)
     except (TypeError, ValueError):
         # A bad optional thumbnail must never prevent the console embed from sending.

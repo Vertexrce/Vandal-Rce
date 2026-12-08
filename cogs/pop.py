@@ -426,7 +426,7 @@ def _build_pop_embed(s: PopulationState, with_gif: bool = False) -> discord.Embe
 
     embed = discord.Embed(
         title=s.name,
-        color=0x00FFFF,
+        color=EMBED_COLOR,
     )
     # Keep each metric on its own row so the panel reads vertically instead
     # of packing three columns across a narrow Discord embed.
@@ -439,7 +439,12 @@ def _build_pop_embed(s: PopulationState, with_gif: bool = False) -> discord.Embe
     embed.add_field(name="Menu", value="Press **Who's Online** to view the current players.", inline=False)
 
     if thumb:
-        embed.set_thumbnail(url=thumb)
+        try:
+            parsed = __import__("urllib.parse", fromlist=["urlsplit"]).urlsplit(str(thumb).strip())
+            if parsed.scheme in ("http", "https") and parsed.netloc and parsed.path.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")):
+                embed.set_thumbnail(url=str(thumb).strip())
+        except (TypeError, ValueError):
+            pass
     elif with_gif:
         embed.set_thumbnail(url="attachment://raze-r.gif")
 
@@ -478,7 +483,7 @@ def _build_players_display(s: PopulationState) -> tuple[discord.Embed, List[str]
     embed = discord.Embed(
         title=f"Who's Online — {len(players)}/{s.maximum}",
         description=chunks[0],
-        color=0x00FFFF,
+        color=EMBED_COLOR,
     )
     embed.set_footer(text=f"{BRAND} • {s.name}")
     return embed, chunks[1:]
@@ -966,7 +971,7 @@ class PopCog(commands.Cog):
             if cached is None:
                 # Try to find an existing message in the channel
                 try:
-                    expected = f"{BRAND} {s.name}".lower()
+                    expected = s.name.lower()
                     async for m in channel.history(limit=50):
                         if m.author.id == self.bot.user.id and m.embeds:
                             if (m.embeds[0].title or "").lower() == expected:
