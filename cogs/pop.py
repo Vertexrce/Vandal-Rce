@@ -31,6 +31,7 @@ from discord.ext import commands, tasks
 
 from db import DB_PATH
 from config import GUILD_ID as _GUILD_ID
+from helpers.rcon import is_nitrado_rce_mode
 
 log = logging.getLogger("SolarixPop")
 
@@ -762,6 +763,19 @@ class PopCog(commands.Cog):
     # ── RCON loop (one per server) ────────────────────────────────────────────
 
     async def _rcon_loop(self, s: PopulationState) -> None:
+        if is_nitrado_rce_mode():
+            s.online = False
+            s.current = 0
+            s.queued = 0
+            s.players = []
+            log.warning(
+                "[%s] Live population is unavailable: this server is configured "
+                "for Nitrado Rust Console Edition without external WebRCON.",
+                s.name,
+            )
+            await self._push_update(s)
+            return
+
         try:
             import websockets
         except ImportError:
@@ -969,8 +983,8 @@ class PopCog(commands.Cog):
                 slug = re.sub(r"[^a-z0-9]+", "-", state.name.lower()).strip("-")[:24]
                 slug = slug or "server"
                 parts.append(
-                    f"{slug}-{state.current}-{state.maximum}"
-                    if state.online else f"{slug}-offline"
+                    f"🎮-players-{state.current}-{state.maximum}-queue-{state.queued}"
+                    if state.online else f"🔴-offline-{slug}"
                 )
 
             new_name = "-".join(parts)[:100].strip("-")

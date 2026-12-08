@@ -123,6 +123,15 @@ async def _init_db():
             PRIMARY KEY(nuke_id, user_id)
         );
         """)
+        # Migrate the old console-role setting to the user-facing admin-role key.
+        await db.execute(
+            """
+            INSERT OR IGNORE INTO economy_settings(guild_id, key, value)
+            SELECT guild_id, 'admin_role', value
+            FROM economy_settings
+            WHERE key='console_role'
+            """
+        )
         # Older versions may have a pending_orders table without server_name.
         cols = await (await db.execute("PRAGMA table_info(pending_orders)")).fetchall()
         if "server_name" not in {str(c[1]) for c in cols}:
@@ -206,7 +215,11 @@ async def _is_console(inter: discord.Interaction) -> bool:
         return False
     if inter.user.guild_permissions.administrator:
         return True
-    role = await _setting(inter.guild.id, "console_role", "")
+    role = await _setting(
+        inter.guild.id,
+        "admin_role",
+        await _setting(inter.guild.id, "console_role", ""),
+    )
     return bool(role.isdigit() and any(r.id == int(role) for r in inter.user.roles))
 
 
@@ -330,13 +343,16 @@ class CartView(discord.ui.View):
         self.stop()
         for child in self.children:
             child.disabled = True
-        e = _embed("Purchase Summary — Successful", "Your purchase has been confirmed and added to your pending orders.")
+        e = _embed("Purchase Summary", "**Successful**\nYour purchase has been confirmed and added to your pending orders.")
         e.set_thumbnail(url=inter.user.display_avatar.url)
         e.add_field(name="Player", value=inter.user.mention, inline=False)
         e.add_field(name="Items", value=f"[{self.quantity}x] [{units}x {self.item['name']}]")
-        e.add_field(name="Balance Before", value=f"{old:,} {self.currency}", inline=True)
-        e.add_field(name="Balance After", value=f"{new:,} {self.currency}", inline=True)
-        e.set_footer(text="Use /take and select the server to receive your order.")
+        e.add_field(
+            name="Balance",
+            value=f"Was: {old:,} {self.currency}\\nNow: {new:,} {self.currency}",
+            inline=False,
+        )
+        e.set_footer(text="Use /take when automated delivery is supported, or contact an admin.")
         await inter.response.edit_message(embed=e, view=None)
 
 
@@ -546,30 +562,30 @@ class EconomyCog(commands.Cog):
     # Admin economy controls — retain the original Vandal command names.
     currency_group = app_commands.Group(name="currency", description="Manage player currency")
 
-    @currency_group.command(name="add", description="Add currency to a player (console role / admin)")
+    @currency_group.command(name="add", description="Add currency to a player (admin role / administrator)")
     async def currency_add(self, inter: discord.Interaction, user: discord.Member, amount: app_commands.Range[int,1,1000000000]):
-        if not inter.guild or not await _is_console(inter): return await inter.response.send_message("Console role or administrator required.", ephemeral=True)
+        if not inter.guild or not await _is_console(inter): return await inter.response.send_message("Admin role or administrator permission required.", ephemeral=True)
         _,new = await _change_balance(inter.guild.id,user.id,amount)
         await inter.response.send_message(embed=_embed("Currency Added", f"Added **{amount:,} {await _currency(inter.guild.id)}** to {user.mention}. Balance: **{new:,}**"), ephemeral=True)
 
-    @currency_group.command(name="add-all", description="Add currency to every non-bot member (console role / admin)")
+    @currency_group.command(name="add-all", description="Add currency to every non-bot member (admin role / administrator)")
     async def currency_add_all(self, inter: discord.Interaction, amount: app_commands.Range[int,1,1000000000]):
-        if not inter.guild or not await _is_console(inter): return await inter.response.send_message("Console role or administrator required.", ephemeral=True)
+        if not inter.guild or not await _is_console(inter): return await inter.response.send_message("Admin role or administrator permission required.", ephemeral=True)
         members=[m for m in inter.guild.members if not m.bot]
         await inter.response.defer(ephemeral=True)
         async with await _connect() as db:
             await db.executemany("INSERT INTO economy_balances(guild_id,user_id,balance) VALUES(?,?,?) ON CONFLICT(guild_id,user_id) DO UPDATE SET balance=balance+excluded.balance", [(inter.guild.id,m.id,amount) for m in members]); await db.commit()
         await inter.followup.send(embed=_embed("Currency Added", f"Added **{amount:,} {await _currency(inter.guild.id)}** to **{len(members)}** members."), ephemeral=True)
 
-    @app_commands.command(name="give", description="Give currency to a player (console role / admin)")
+    @app_commands.command(name="give", description="Give currency to a player (admin role / administrator)")
     async def give(self, inter: discord.Interaction, user: discord.Member, amount: app_commands.Range[int,1,1000000000]):
-        if not inter.guild or not await _is_console(inter): return await inter.response.send_message("Console role or administrator required.", ephemeral=True)
+        if not inter.guild or not await _is_console(inter): return await inter.response.send_message("Admin role or administrator permission required.", ephemeral=True)
         _,new=await _change_balance(inter.guild.id,user.id,amount)
         await inter.response.send_message(embed=_embed("Currency Given", f"Gave **{amount:,} {await _currency(inter.guild.id)}** to {user.mention}. New balance: **{new:,}**"), ephemeral=True)
 
-    @app_commands.command(name="give-all", description="Give currency to all non-bot members (console role / admin)")
+    @app_commands.command(name="give-all", description="Give currency to all non-bot members (admin role / administrator)")
     async def give_all(self, inter: discord.Interaction, amount: app_commands.Range[int,1,1000000000]):
-        if not inter.guild or not await _is_console(inter): return await inter.response.send_message("Console role or administrator required.", ephemeral=True)
+        if not inter.guild or not await _is_console(inter): return await inter.response.send_message("Admin role or administrator permission required.", ephemeral=True)
         members=[m for m in inter.guild.members if not m.bot]
         await inter.response.defer(ephemeral=True)
         async with await _connect() as db:
@@ -590,10 +606,10 @@ class EconomyCog(commands.Cog):
         await _set_setting(inter.guild.id,"daily_amount",str(amount))
         await inter.response.send_message(f"Daily reward set to **{amount:,} {await _currency(inter.guild.id)}**.", ephemeral=True)
 
-    @eco_set.command(name="console-role", description="Set the role allowed to manage currency and the shop")
-    async def set_console_role(self, inter: discord.Interaction, role: discord.Role):
+    @eco_set.command(name="admin-role", description="Set the role allowed to manage the economy and shop")
+    async def set_admin_role(self, inter: discord.Interaction, role: discord.Role):
         if not inter.guild or not inter.user.guild_permissions.administrator: return await inter.response.send_message("Administrator permission required.", ephemeral=True)
-        await _set_setting(inter.guild.id,"console_role",str(role.id))
+        await _set_setting(inter.guild.id, "admin_role", str(role.id))
         await inter.response.send_message(f"{role.mention} can now manage the economy and shop.", ephemeral=True)
 
     shop_manage = app_commands.Group(name="shop-manage", description="Administer the Vandal shop")
@@ -602,7 +618,7 @@ class EconomyCog(commands.Cog):
 
     @category_group.command(name="add", description="Create a shop category")
     async def category_add(self, inter: discord.Interaction, name: app_commands.Range[str,1,50]):
-        if not await _is_console(inter): return await inter.response.send_message("Console role or administrator required.", ephemeral=True)
+        if not await _is_console(inter): return await inter.response.send_message("Admin role or administrator permission required.", ephemeral=True)
         try:
             async with await _connect() as db:
                 await db.execute("INSERT INTO shop_categories(guild_id,name) VALUES(?,?)",(inter.guild.id,name.strip())); await db.commit()
@@ -612,7 +628,7 @@ class EconomyCog(commands.Cog):
 
     @category_group.command(name="remove", description="Remove a category and its shop entries")
     async def category_remove(self, inter: discord.Interaction, name: str):
-        if not await _is_console(inter): return await inter.response.send_message("Console role or administrator required.",ephemeral=True)
+        if not await _is_console(inter): return await inter.response.send_message("Admin role or administrator permission required.",ephemeral=True)
         row=await _one("SELECT id FROM shop_categories WHERE guild_id=? AND name=?",(inter.guild.id,name))
         if not row: return await inter.response.send_message("Category not found.",ephemeral=True)
         async with await _connect() as db:
@@ -621,7 +637,7 @@ class EconomyCog(commands.Cog):
 
     @item_group.command(name="add", description="Add a permitted non-combat item to a category")
     async def item_add(self, inter: discord.Interaction, category: str, name: str, shortname: str, price: app_commands.Range[int,1,1000000000], amount: app_commands.Range[int,1,10000]=1):
-        if not await _is_console(inter): return await inter.response.send_message("Console role or administrator required.",ephemeral=True)
+        if not await _is_console(inter): return await inter.response.send_message("Admin role or administrator permission required.",ephemeral=True)
         shortname=shortname.strip().lower()
         if shortname not in SAFE_ITEMS:
             return await inter.response.send_message("That shortname is not on the permitted non-combat item list.",ephemeral=True)
@@ -633,7 +649,7 @@ class EconomyCog(commands.Cog):
 
     @item_group.command(name="remove", description="Remove an item from a category")
     async def item_remove(self, inter: discord.Interaction, category: str, name: str):
-        if not await _is_console(inter): return await inter.response.send_message("Console role or administrator required.",ephemeral=True)
+        if not await _is_console(inter): return await inter.response.send_message("Admin role or administrator permission required.",ephemeral=True)
         cat=await _one("SELECT id FROM shop_categories WHERE guild_id=? AND name=?",(inter.guild.id,category))
         if not cat: return await inter.response.send_message("Category not found.",ephemeral=True)
         async with await _connect() as db:
