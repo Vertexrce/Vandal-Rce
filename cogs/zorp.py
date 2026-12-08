@@ -55,7 +55,7 @@ except ImportError:
 
 COOLDOWN_S           = 0 * 60        # 10 minutes between bubble create requests
 MIN_BUBBLE_DISTANCE  = 120            # minimum world units between two bubbles
-TEAM_CHECK_INTERVAL  = 60             # zone status watcher tick every minute
+TEAM_CHECK_INTERVAL  = 3             # zone status watcher tick every minute
 RELATIONSHIP_CHECK_INTERVAL = 5       # active-Zorp team membership check
 COMMAND_SPACING      = 0.04           # 40 ms gap between RCON commands
 STARTUP_GRACE        = 2 * 60        # watcher waits 2 min after bot start
@@ -68,7 +68,7 @@ QUICKCHAT_TRIGGER = "d11_quick_chat_questions_slot_1"   # "Can I build around he
 QUICKCHAT_YES     = "d11_quick_chat_responses_slot_0"   # "Yes"
 QUICKCHAT_GOODBYE = "d11_quick_chat_responses_slot_6"   # "Goodbye"
 
-TRIGGER_PROMPT_COOLDOWN = 50  # seconds before the same player can trigger the prompt again
+TRIGGER_PROMPT_COOLDOWN = 20  # seconds before the same player can trigger the prompt again
 
 # Known quick-chat prefix — used to detect quick-chats that arrive as "Chat" type
 _QUICKCHAT_PREFIX = "d11_quick_chat"
