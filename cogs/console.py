@@ -16,7 +16,7 @@ import asyncio
 import inspect
 import json
 import os
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import aiosqlite
 import discord
@@ -36,6 +36,17 @@ except (ImportError, AttributeError):
         if _domain
         else "https://imgur.com/a/WZatroJ#w36urf3"
     )
+
+def _set_safe_thumbnail(embed: discord.Embed) -> None:
+    """Only attach a thumbnail when the configured value is a valid HTTP(S) URL."""
+    value = str(THUMBNAIL_URL or "").strip()
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme in ("http", "https") and parsed.netloc and parsed.hostname:
+            embed.set_thumbnail(url=value)
+    except (TypeError, ValueError):
+        # A bad optional thumbnail must never prevent the console embed from sending.
+        return
 
 _NO_ROLE_MSG = "You must have the console access role \U0001f511 `console key` to use this command!"
 
@@ -129,7 +140,7 @@ def _manual_console_embed(server_name: str, commands: list[str], guild=None) -> 
 
 def _err_embed(title: str, desc: str, guild: discord.Guild | None = None) -> discord.Embed:
     e = discord.Embed(title=title, description=desc, color=THEME_COLOR)
-    e.set_thumbnail(url=THUMBNAIL_URL)
+    _set_safe_thumbnail(e)
     if guild and guild.icon:
         e.set_footer(text=guild.name, icon_url=guild.icon.url)
     e.timestamp = discord.utils.utcnow()
@@ -142,7 +153,7 @@ def _ok_embed(title: str, command: str, server_name: str, response: str, guild: 
         description=f"**Command:**\n```\n{command}\n```",
         color=THEME_COLOR,
     )
-    e.set_thumbnail(url=THUMBNAIL_URL)
+    _set_safe_thumbnail(e)
     e.add_field(name="Server", value=server_name, inline=True)
     if response and response not in ("Command sent.", "Command sent (no response received)."):
         e.add_field(name="Response", value=f"```\n{response[:1000]}\n```", inline=False)
@@ -186,7 +197,7 @@ def _multi_ok_embed(
         description=desc,
         color=THEME_COLOR,
     )
-    e.set_thumbnail(url=THUMBNAIL_URL)
+    _set_safe_thumbnail(e)
 
     # Summary row — three inline fields like the screenshot
     status_str = f"✅{success}" + (f" | ❌{fail}" if fail else "")
