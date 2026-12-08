@@ -31,7 +31,6 @@ from discord.ext import commands, tasks
 
 from db import DB_PATH
 from config import GUILD_ID as _GUILD_ID
-from helpers.rcon import is_nitrado_rce_mode
 
 log = logging.getLogger("SolarixPop")
 
@@ -763,19 +762,6 @@ class PopCog(commands.Cog):
     # ── RCON loop (one per server) ────────────────────────────────────────────
 
     async def _rcon_loop(self, s: PopulationState) -> None:
-        if is_nitrado_rce_mode():
-            s.online = False
-            s.current = 0
-            s.queued = 0
-            s.players = []
-            log.warning(
-                "[%s] Live population is unavailable: this server is configured "
-                "for Nitrado Rust Console Edition without external WebRCON.",
-                s.name,
-            )
-            await self._push_update(s)
-            return
-
         try:
             import websockets
         except ImportError:
@@ -978,16 +964,12 @@ class PopCog(commands.Cog):
             if not isinstance(channel, discord.TextChannel):
                 continue
 
-            parts = []
-            for state in self.states.values():
-                slug = re.sub(r"[^a-z0-9]+", "-", state.name.lower()).strip("-")[:24]
-                slug = slug or "server"
-                parts.append(
-                    f"🎮-players-{state.current}-{state.maximum}-queue-{state.queued}"
-                    if state.online else f"🔴-offline-{slug}"
-                )
-
-            new_name = "-".join(parts)[:100].strip("-")
+            # One compact aggregate channel label, matching the requested style.
+            # Offline servers contribute zero so the channel never shows stale counts.
+            online_states = [state for state in self.states.values() if state.online]
+            players = sum(max(0, int(state.current)) for state in online_states)
+            queued = sum(max(0, int(state.queued)) for state in online_states)
+            new_name = f"👥{players}⌛{queued} - Population"
             if not new_name or channel.name == new_name:
                 continue
 
