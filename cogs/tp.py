@@ -49,10 +49,10 @@ except ImportError:
 
 COMMAND_SPACING      = 0.04
 RCON_RECONNECT_DELAY = 30.0
-MAX_TP_LOCATIONS_PER_DIRECTION = 10
 COOLDOWN_DEFAULT     = 60    # seconds — per-player TP cooldown
 COMBAT_LOCK_DEFAULT  = 60    # seconds — blocked after taking damage
 TP_COUNTDOWN_SECS    = 5     # seconds of warning before the teleport fires
+MAX_TP_LOCATIONS     = 10    # maximum saved destinations per server + direction
 
 # Correct Rust RCON teleport format: global.teleportpos (x,y,z) "PlayerName"
 # Coordinates use 2 decimal places inside parentheses; player name comes AFTER.
@@ -335,12 +335,6 @@ def _db_init() -> None:
             )
         """)
 
-    # Add per-location selection weight to existing databases.
-    try:
-        con.execute("ALTER TABLE tp_points ADD COLUMN weight INTEGER NOT NULL DEFAULT 1")
-    except sqlite3.OperationalError:
-        pass  # Column already exists.
-
     con.execute(
         "CREATE INDEX IF NOT EXISTS idx_tp_server_dir ON tp_points (server_id, direction)"
     )
@@ -358,20 +352,25 @@ def _db_init() -> None:
 
 
 def _add_tp_sync(server_id: str, direction: str, label: str, x: float, y: float, z: float) -> int:
-    """Insert a new TP variant, enforcing the per-direction location limit."""
+    """Insert a TP variant; return 0 when the per-direction limit is reached."""
     con = sqlite3.connect(DB_PATH)
-    count = con.execute("SELECT COUNT(*) FROM tp_points WHERE server_id=? AND direction=?", (server_id, direction.upper())).fetchone()[0]
-    if count >= MAX_TP_LOCATIONS_PER_DIRECTION:
+    try:
+        count = con.execute(
+            "SELECT COUNT(*) FROM tp_points WHERE server_id=? AND direction=?",
+            (server_id, direction.upper()),
+        ).fetchone()[0]
+        if count >= MAX_TP_LOCATIONS:
+            return 0
+
+        cur = con.execute(
+            "INSERT INTO tp_points (server_id, direction, label, x, y, z) VALUES (?, ?, ?, ?, ?, ?)",
+            (server_id, direction.upper(), label, x, y, z),
+        )
+        row_id = cur.lastrowid
+        con.commit()
+        return int(row_id or 0)
+    finally:
         con.close()
-        raise ValueError(f"A maximum of {MAX_TP_LOCATIONS_PER_DIRECTION} locations is allowed for each direction.")
-    cur = con.execute(
-        "INSERT INTO tp_points (server_id, direction, label, x, y, z) VALUES (?, ?, ?, ?, ?, ?)",
-        (server_id, direction.upper(), label, x, y, z),
-    )
-    row_id = cur.lastrowid
-    con.commit()
-    con.close()
-    return row_id  # type: ignore[return-value]
 
 
 def _get_tps_for_direction_sync(server_id: str, direction: str) -> list[dict]:
@@ -448,35 +447,6 @@ def _tp_display_label(tp: dict) -> str:
     return tp.get("label") or DIRECTION_LABELS.get(tp["direction"], tp["direction"])
 
 
-async def _log_tp_event(bot: commands.Bot, srv: dict, player: str, direction: str, destination: str, status: str, details: str = "") -> None:
-    """Send a teleport result to this guild's separately configured TP log channel."""
-    try:
-        guild_id = int(srv.get("guild_id") or 0)
-        channel_id = await _run(_get_setting_sync, guild_id, "tp_log_channel", 0)
-        if not channel_id:
-            return
-        guild = bot.get_guild(guild_id)
-        channel = guild.get_channel(channel_id) if guild else None
-        if channel is None and guild:
-            try:
-                channel = await guild.fetch_channel(channel_id)
-            except Exception:
-                return
-        if channel is None or not hasattr(channel, "send"):
-            return
-        color = EMBED_OK if status.lower() == "success" else EMBED_ERR
-        embed = discord.Embed(title=f"TP {status.title()}", color=color, timestamp=discord.utils.utcnow())
-        embed.add_field(name="Player", value=player[:100], inline=True)
-        embed.add_field(name="Server", value=str(srv.get("name") or srv.get("server_name") or srv.get("server_id") or "Unknown"), inline=True)
-        embed.add_field(name="Direction", value=direction, inline=True)
-        embed.add_field(name="Destination", value=destination[:100], inline=True)
-        if details:
-            embed.add_field(name="Details", value=details[:900], inline=False)
-        await channel.send(embed=embed)
-    except Exception:
-        log.exception("[TP] Could not write TP log")
-
-
 # ── Autocomplete ──────────────────────────────────────────────────────────────
 
 async def _server_ac(inter: discord.Interaction, current: str):
@@ -540,10 +510,13 @@ class GetNameOnlyModal(discord.ui.Modal, title="Add TP Location"):
         x, y, z   = coords["x"], coords["y"], coords["z"]
         server_id = str(self._srv["server_id"])
 
-        try:
-            row_id = await _run(_add_tp_sync, server_id, self._direction, label, x, y, z)
-        except ValueError as exc:
-            return await inter.followup.send(f"❌ {exc}", ephemeral=True)
+        row_id = await _run(_add_tp_sync, server_id, self._direction, label, x, y, z)
+        if not row_id:
+            return await inter.followup.send(
+                f"❌ **{dir_label}** already has the maximum of **{MAX_TP_LOCATIONS}** locations. "
+                "Delete an existing location before adding another.",
+                ephemeral=True,
+            )
         variants  = await _run(_get_tps_for_direction_sync, server_id, self._direction)
         var_count = len(variants)
 
@@ -622,10 +595,13 @@ class GetPosAndNameModal(discord.ui.Modal, title="Add TP Location"):
         x, y, z   = coords["x"], coords["y"], coords["z"]
         server_id = str(self._srv["server_id"])
 
-        try:
-            row_id = await _run(_add_tp_sync, server_id, self._direction, label, x, y, z)
-        except ValueError as exc:
-            return await inter.followup.send(f"❌ {exc}", ephemeral=True)
+        row_id = await _run(_add_tp_sync, server_id, self._direction, label, x, y, z)
+        if not row_id:
+            return await inter.followup.send(
+                f"❌ **{dir_label}** already has the maximum of **{MAX_TP_LOCATIONS}** locations. "
+                "Delete an existing location before adding another.",
+                ephemeral=True,
+            )
         variants  = await _run(_get_tps_for_direction_sync, server_id, self._direction)
         var_count = len(variants)
 
@@ -1056,8 +1032,8 @@ class TpCog(commands.Cog):
                 f"<color=#FFD700>{secs_left}s</color>.")
             return
 
-        # Pick one saved location with an even random chance.
-        tp = random.choice(variants)
+        # ── Pick a random variant ─────────────────────────────────────────────
+        tp      = random.choice(variants)
         x, y, z = tp["x"], tp["y"], tp["z"]
         tp_name = _tp_display_label(tp)
 
@@ -1080,13 +1056,12 @@ class TpCog(commands.Cog):
         # Detect failure keywords in the RCON response
         _FAIL = ("error", "unknown", "invalid", "not found", "couldn't", "failed", "no player")
         result_l = (result or "").lower()
-        if not result_l or any(kw in result_l for kw in _FAIL):
+        if result_l and any(kw in result_l for kw in _FAIL):
             await asyncio.sleep(COMMAND_SPACING)
             await _say(srv,
                 f"<b><color=#FFA500>[TP]</color></b> "
                 f"<color=#FF0000>Teleport failed for {player} — "
                 f"check the server console.</color>")
-            await _log_tp_event(self.bot, srv, player, direction, tp_name, "failed", result or "RCON returned an empty response")
             return
 
         await asyncio.sleep(COMMAND_SPACING)
@@ -1094,13 +1069,12 @@ class TpCog(commands.Cog):
             f"<b><color=#FFA500>[TP]</color></b> "
             f"<color=#00BFFF>{player}</color> — "
             f"Teleported to <color=#FFD700>{tp_name}</color>!")
-        await _log_tp_event(self.bot, srv, player, direction, tp_name, "success", f"Coordinates: {x:.2f}, {y:.2f}, {z:.2f}")
 
     # ── Slash commands ────────────────────────────────────────────────────────
 
     tp = app_commands.Group(name="tp", description="Custom teleport points")
 
-    @tp.command(name="set", description="Add a TP location — multiple per direction are supported (random selection)")
+    @tp.command(name="set", description="Add a random TP destination (up to 10 per direction)")
     @app_commands.describe(
         server="Game server (from game-server list)",
         direction="Compass direction quick-chat slot (N, NE, E, SE, S, SW, W, NW)",
@@ -1131,6 +1105,12 @@ class TpCog(commands.Cog):
         server_id = str(srv["server_id"])
         existing  = await _run(_get_tps_for_direction_sync, server_id, direction)
         ex_count  = len(existing)
+        if ex_count >= MAX_TP_LOCATIONS:
+            return await inter.response.send_message(
+                f"❌ **{dir_label}** already has the maximum of **{MAX_TP_LOCATIONS}** locations. "
+                "Use `/tp delete` to remove one before adding another.",
+                ephemeral=True,
+            )
         ex_note   = (
             f"\n> ⚠️ **{ex_count} location{'s' if ex_count != 1 else ''} already set** "
             f"for {dir_label}. The new one will be added as an additional variant."
@@ -1150,7 +1130,9 @@ class TpCog(commands.Cog):
             description=(
                 f"**Step 1 —** Go in-game and stand at the exact spot you want "
                 f"**{dir_label}** to teleport players to.\n\n"
-                f"**Step 2 —** Click **📍 Get My Position** below."
+                f"**Step 2 —** Click **📍 Get My Position** below.\n\n"
+                f"Up to **{MAX_TP_LOCATIONS}** locations can be saved for this direction; "
+                f"players are sent to a randomly selected saved location each time."
                 f"{ign_note}"
                 f"{ex_note}"
             ),
@@ -1166,16 +1148,6 @@ class TpCog(commands.Cog):
 
         view = SetTpPanel(srv=srv, server_name=server, direction=direction)
         await inter.response.send_message(embed=embed, view=view, ephemeral=True)
-
-    @tp.command(name="setlogchannel", description="Set the separate Discord channel for teleport logs")
-    @app_commands.describe(channel="Channel where successful and failed teleports will be logged")
-    async def cmd_setlogchannel(self, inter: discord.Interaction, channel: discord.TextChannel) -> None:
-        if not inter.guild:
-            return await inter.response.send_message("Server only.", ephemeral=True)
-        if not _is_admin(inter):
-            return await inter.response.send_message("❌ Admin only.", ephemeral=True)
-        await _run(_set_setting_sync, inter.guild.id, "tp_log_channel", channel.id)
-        await inter.response.send_message(f"✅ TP logs will be sent to {channel.mention}. This is separate from your other bot logs.", ephemeral=True)
 
     @tp.command(name="setcooldown", description="Set TP cooldown between uses per player (admin only)")
     @app_commands.describe(seconds="Seconds between teleports per player (0 = no cooldown)")
@@ -1310,8 +1282,7 @@ class TpCog(commands.Cog):
                 f"**Cooldown:** `{cd_secs}s` per player  •  "
                 f"**Combat Lock:** `{'Off' if cl_secs <= 0 else str(cl_secs) + 's'}` after damage  •  "
                 f"**Countdown:** `{TP_COUNTDOWN_SECS}s` before teleport\n"
-                f"Locations are selected randomly with an equal chance. "
-                f"Maximum **10 locations per direction**."
+                f"When multiple locations exist for a direction, one is chosen **at random**."
             ),
             color=EMBED_INFO,
         )
