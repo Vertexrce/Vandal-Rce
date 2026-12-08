@@ -69,8 +69,25 @@ async def category_autocomplete(inter: discord.Interaction, current: str):
     rows = await all_('SELECT name FROM eco_categories WHERE guild_id=? AND server_id=? ORDER BY name', (inter.guild.id, sid))
     return [app_commands.Choice(name=str(r['name'])[:100], value=str(r['name'])) for r in rows if current.lower() in str(r['name']).lower()][:25]
 
+ITEM_TYPES = {
+    'Resources': {'wood', 'stones', 'metal.fragments', 'metal.ore', 'metal.refined', 'charcoal', 'cloth', 'leather', 'fat.animal', 'scrap', 'lowgradefuel'},
+    'Components': {'rope', 'sewingkit', 'gears', 'metalpipe', 'metalblade'},
+    'Food & Drink': {'can.tuna', 'can.beans', 'water.jug', 'water.purified', 'chicken.cooked', 'food.apple', 'corn', 'mushroom', 'blueberries', 'granolabar'},
+    'Clothing & Armor': {'hoodie', 'pants', 'boots.project', 'jacket', 'hat.boonie', 'hat.cap', 'burlap.shirt', 'burlap.trousers'},
+    'Tools & Misc': {'sleepingbag', 'campfire', 'lantern', 'map', 'torch', 'flashlight.held', 'binoculars', 'fishing.rod'},
+    'Weapons': set(),
+    'Ammunition': set(),
+    'Attachments': set(),
+    'Medical': set(),
+    'Building': set(),
+    'Other': set(),
+}
+
 async def item_shortname_autocomplete(inter: discord.Interaction, current: str):
-    matches = [(short, name) for short, name in ITEMS.items() if current.lower() in short.lower() or current.lower() in name.lower()]
+    selected_type = getattr(inter.namespace, 'item_type', None)
+    selected_type = selected_type.value if isinstance(selected_type, app_commands.Choice) else selected_type
+    allowed = ITEM_TYPES.get(selected_type, set()) if selected_type else set(ITEMS)
+    matches = [(short, name) for short, name in ITEMS.items() if short in allowed and (current.lower() in short.lower() or current.lower() in name.lower())]
     return [app_commands.Choice(name=f'{name} ({short})'[:100], value=short) for short, name in matches[:25]]
 
 async def server_name(gid: int, sid: str) -> str:
@@ -184,55 +201,81 @@ class DeliverNowView(discord.ui.View):
 
 class CartView(discord.ui.View):
 
+    BASKET_IMAGE = 'https://media.discordapp.net/ephemeral-attachments/1559810893561331732/1579721861577572432/basket.webp?ex=6b18de21&is=6b178ca1&hm=8c72b569fa03990778769822bb056d246288a727214a2b3d11f6fd56d3945460&format=webp&width=128&height=128'
+
     def __init__(self, cog, inter, server_id, product):
         super().__init__(timeout=240)
         self.cog, self.gid, self.sid, self.uid = (cog, inter.guild.id, server_id, inter.user.id)
+        self.display_name = inter.user.display_name
         self.product = dict(product)
         self.quantity = 1
-        self.currency_name = 'Points'
+        self.currency_name = 'BASKET'
+
+        remove_select = discord.ui.Select(
+            placeholder='Select an item to remove',
+            min_values=1, max_values=1, row=0,
+            options=[discord.SelectOption(label=str(self.product['name'])[:100], value='remove')]
+        )
+        remove_select.callback = self.remove_selected
+        self.remove_select = remove_select
+        self.add_item(remove_select)
+
+        quantity_options = [
+            discord.SelectOption(label=f'{n}x', value=str(n), default=(n == self.quantity))
+            for n in range(1, 26)
+        ]
+        quantity_select = discord.ui.Select(
+            placeholder='Select an item to adjust quantity',
+            min_values=1, max_values=1, row=1, options=quantity_options
+        )
+        quantity_select.callback = self.quantity_selected
+        self.quantity_select = quantity_select
+        self.add_item(quantity_select)
 
     async def interaction_check(self, inter):
         if inter.user.id != self.uid:
-            await inter.response.send_message('This purchase menu belongs to another player.')
+            await inter.response.send_message('This basket belongs to another player.')
             return False
         return True
 
     async def embed(self):
         balance = await get_balance(self.gid, self.sid, self.uid)
         total = int(self.product['price']) * self.quantity
-        e = emb('Purchase Review', 'Select to remove an item, adjust quantity, cancel, or confirm purchase.')
-        e.add_field(name='Item', value=f"{self.product['name']} (`{self.product['shortname']}`)", inline=False)
-        e.add_field(name='Quantity', value=f"{self.quantity} order(s) · {int(self.product['quantity']) * self.quantity} item(s)", inline=True)
-        e.add_field(name='Total', value=f'{total:,} {self.currency_name}', inline=True)
-        e.add_field(name='Balance', value=f'{balance:,} → {balance - total:,} {self.currency_name}', inline=False)
+        item_count = int(self.product['quantity']) * self.quantity
+        e = emb(f"<@{self.uid}> 🔗's Basket")
+        e.description = (
+            f'**{self.quantity}x ({item_count}x {self.product["shortname"]})**\n\n'
+            f'**START BALANCE: {balance:,} {self.currency_name}**\n'
+            f'**BASKET COST: {total:,}**\n'
+            f'**AFTER BALANCE: {balance - total:,}**'
+        )
+        e.set_thumbnail(url=self.BASKET_IMAGE)
         return e
 
     async def refresh(self, inter):
         bal = await get_balance(self.gid, self.sid, self.uid)
-        self.confirm.disabled = bal < int(self.product['price']) * self.quantity
+        total = int(self.product['price']) * self.quantity
+        self.confirm.disabled = bal < total
+        self.quantity_select.options = [
+            discord.SelectOption(label=f'{n}x', value=str(n), default=(n == self.quantity))
+            for n in range(1, 26)
+        ]
         await inter.response.edit_message(embed=await self.embed(), view=self)
 
-    @discord.ui.button(label='−', style=discord.ButtonStyle.secondary, row=0)
-    async def decrease(self, inter, button):
-        self.quantity = max(1, self.quantity - 1)
-        await self.refresh(inter)
-
-    @discord.ui.button(label='+', style=discord.ButtonStyle.secondary, row=0)
-    async def increase(self, inter, button):
-        self.quantity = min(100, self.quantity + 1)
-        await self.refresh(inter)
-
-    @discord.ui.button(label='Remove Item', style=discord.ButtonStyle.danger, row=1)
-    async def remove(self, inter, button):
+    async def remove_selected(self, inter):
         self.stop()
-        await inter.response.edit_message(embed=emb('Item Removed', 'The item was removed from this purchase.'), view=None)
+        await inter.response.edit_message(embed=emb('Basket', 'Your basket is empty.'), view=None)
 
-    @discord.ui.button(label='Cancel Purchase', style=discord.ButtonStyle.secondary, row=1)
+    async def quantity_selected(self, inter):
+        self.quantity = int(self.quantity_select.values[0])
+        await self.refresh(inter)
+
+    @discord.ui.button(label='Cancel Purchase', style=discord.ButtonStyle.secondary, row=2)
     async def cancel(self, inter, button):
         self.stop()
         await inter.response.edit_message(embed=emb('Purchase Cancelled', 'No points were deducted.'), view=None)
 
-    @discord.ui.button(label='Confirm Purchase', style=discord.ButtonStyle.success, row=1)
+    @discord.ui.button(label='Confirm Purchase', style=discord.ButtonStyle.success, row=2)
     async def confirm(self, inter, button):
         await inter.response.defer()
         total = int(self.product['price']) * self.quantity
@@ -248,23 +291,16 @@ class CartView(discord.ui.View):
                 new = old - total
                 await db.execute('UPDATE economy_server_balances SET balance=? WHERE guild_id=? AND server_id=? AND user_id=?', (new, self.gid, self.sid, self.uid))
                 cur = await db.execute('INSERT INTO eco_orders(guild_id,server_id,user_id,product_type,product_name,shortname,amount,created_at) VALUES(?,?,?,?,?,?,?,?)', (self.gid, self.sid, self.uid, self.product['product_type'], self.product['name'], self.product['shortname'], amount, int(time.time())))
-                order_id = cur.lastrowid
                 await db.commit()
         except Exception:
             log.exception('Shop purchase transaction failed')
             return await inter.followup.send('Purchase could not be saved. No points were deducted.')
         self.stop()
-        e = emb('Purchase Summary', '<:success:> **Successful**\n• [1x] [' + f"{amount}x {self.product['name']}" + ']')
-        e.set_thumbnail(url=inter.user.display_avatar.url)
-        e.add_field(name='Balance', value=f'Was: {old:,} {self.currency_name}\nNow: {new:,} {self.currency_name}', inline=False)
-        e.set_footer(text="Use the in-game 'Here, take this' quick-chat order trigger to claim, or press Deliver Now.")
+        summary = emb('Purchase Summary', f'✅ **Purchase Successful**\n**{self.quantity}x ({amount}x {self.product["shortname"]})**')
+        summary.add_field(name='Balance', value=f'{old:,} → {new:,} {self.currency_name}', inline=False)
         for child in self.children:
             child.disabled = True
-        await inter.followup.send(embed=e, view=DeliverNowView(self.cog, self.gid, self.sid, self.uid, order_id))
-        try:
-            await inter.message.edit(embed=e, view=self)
-        except discord.HTTPException:
-            pass
+        await inter.edit_original_response(embed=summary, view=None)
 
 class CategorySelect(discord.ui.Select):
 
@@ -273,20 +309,31 @@ class CategorySelect(discord.ui.Select):
         super().__init__(placeholder='Select a category', options=[discord.SelectOption(label=str(r['name'])[:100], value=str(r['id'])) for r in categories[:25]])
 
     async def callback(self, inter):
-        rows = await all_('SELECT * FROM eco_products WHERE guild_id=? AND server_id=? AND category_id=? ORDER BY name', (self.gid, self.sid, int(self.values[0])))
-        if not rows:
+        category_id = int(self.values[0])
+        children = await all_('SELECT * FROM eco_categories WHERE guild_id=? AND server_id=? AND parent_id=? ORDER BY name', (self.gid, self.sid, category_id))
+        products = await all_('SELECT * FROM eco_products WHERE guild_id=? AND server_id=? AND category_id=? ORDER BY name', (self.gid, self.sid, category_id))
+        if children:
+            view = CategoryView(self.cog, self.gid, self.sid, children, products)
+            e = emb('Shop', 'Choose a subcategory or select an item in this category.')
+            for r in products[:20]:
+                e.add_field(name=r['name'], value=f"{int(r['price']):,} points · {int(r['quantity'])}x", inline=True)
+            return await inter.response.edit_message(embed=e, view=view)
+        if not products:
             return await inter.response.edit_message(embed=emb('Shop', 'This category is empty.'), view=None)
-        view = ProductSelect(self.cog, self.sid, rows)
+        view = ProductSelect(self.cog, self.sid, products)
         e = emb('Shop', 'Select an item to continue.')
-        for r in rows[:20]:
+        for r in products[:20]:
             e.add_field(name=r['name'], value=f"{int(r['price']):,} points · {int(r['quantity'])}x", inline=True)
         await inter.response.edit_message(embed=e, view=view)
 
 class CategoryView(discord.ui.View):
 
-    def __init__(self, cog, gid, sid, categories):
+    def __init__(self, cog, gid, sid, categories, products=None):
         super().__init__(timeout=180)
         self.add_item(CategorySelect(cog, gid, sid, categories))
+        if products:
+            product_view = ProductSelect(cog, sid, products)
+            self.add_item(product_view.children[0])
 
 class ProductSelect(discord.ui.View):
 
@@ -484,8 +531,9 @@ class EconomyCog(commands.Cog):
     @app_commands.command(name='admin-shop-add-item', description='Add a Rust item to a selected server shop')
     @app_commands.autocomplete(server=server_autocomplete)
     @app_commands.autocomplete(category=category_autocomplete)
+    @app_commands.choices(item_type=[app_commands.Choice(name=name, value=name) for name in ITEM_TYPES])
     @app_commands.autocomplete(shortname=item_shortname_autocomplete)
-    async def admin_shop_add_item(self, inter: discord.Interaction, server: str, category: str, name: str, shortname: str, price: app_commands.Range[int, 1, 1000000000], quantity: app_commands.Range[int, 1, 10000]):
+    async def admin_shop_add_item(self, inter: discord.Interaction, server: str, category: str, item_type: app_commands.Choice[str], name: str, shortname: str, price: app_commands.Range[int, 1, 1000000000], quantity: app_commands.Range[int, 1, 10000]):
         if not await admin_allowed(inter):
             return await inter.response.send_message('Admin role required.')
         shortname = shortname.strip().lower()
