@@ -697,9 +697,6 @@ class GameServersCog(commands.Cog):
         e.add_field(name="Port",          value=f"`{new_port}`",  inline=True)
         await inter.followup.send(embed=e, ephemeral=True)
 
-    # ── /game-server list ─────────────────────────────────────────────────────
-
-    @gs.command(name="list", description="List all configured game servers (admin only)")
     # ── /game-server rcon-info ─────────────────────────────────────────────────
 
     @gs.command(name="rcon-info", description="Show saved RCON connection details (admin only)")
@@ -783,6 +780,8 @@ class GameServersCog(commands.Cog):
         embeds.append(current)
         await inter.response.send_message(embeds=embeds, ephemeral=True)
 
+    # ── /game-server list ─────────────────────────────────────────────────────
+    @gs.command(name="list", description="List all configured game servers (admin only)")
     async def list_servers(self, inter: discord.Interaction):
         if not inter.guild:
             return await inter.response.send_message("Server only.", ephemeral=True)
