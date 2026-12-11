@@ -700,6 +700,89 @@ class GameServersCog(commands.Cog):
     # ── /game-server list ─────────────────────────────────────────────────────
 
     @gs.command(name="list", description="List all configured game servers (admin only)")
+    # ── /game-server rcon-info ─────────────────────────────────────────────────
+
+    @gs.command(name="rcon-info", description="Show saved RCON connection details (admin only)")
+    async def rcon_info(self, inter: discord.Interaction):
+        if not inter.guild:
+            return await inter.response.send_message("Server only.", ephemeral=True)
+        if not _is_admin(inter):
+            return await inter.response.send_message(
+                embed=_err_embed(
+                    inter,
+                    "Game Server — Permission Denied",
+                    "You must have administrator permissions to view saved RCON credentials.",
+                ),
+                ephemeral=True,
+            )
+
+        rows = await _fetchall(
+            "SELECT name, rcon_host, rcon_port, rcon_password, region "
+            "FROM game_servers WHERE guild_id=? ORDER BY name",
+            (inter.guild.id,),
+        )
+        if not rows:
+            return await inter.response.send_message(
+                embed=_err_embed(
+                    inter,
+                    "Game Server — RCON Info",
+                    "No game servers have been saved for this Discord server.",
+                ),
+                ephemeral=True,
+            )
+
+        # Credentials are sent ephemerally so only the invoking admin can see them.
+        embeds = []
+        current = discord.Embed(
+            title="Game Server — Saved RCON Info",
+            description="Saved connection details for this Discord server.",
+            color=THEME_COLOR,
+        )
+        current.set_thumbnail(url=THUMB_OK)
+        if inter.guild.icon:
+            current.set_footer(text="Game Server — Saved RCON Info", icon_url=inter.guild.icon.url)
+        current.timestamp = discord.utils.utcnow()
+
+        for row in rows:
+            host = str(row["rcon_host"] or "")
+            port = int(row["rcon_port"] or 0)
+            password = str(row["rcon_password"] or "")
+            tracking_only = host.startswith("nitrado-rce:") or port == 0
+
+            if tracking_only:
+                value = (
+                    "**IP / Host:** `Not configured`\n"
+                    "**Port:** `Not configured`\n"
+                    "**Password:** `Not configured`\n"
+                    "*This entry is saved as Nitrado RCE tracking-only.*"
+                )
+            else:
+                safe_host = host.replace("`", "\\`")
+                safe_password = password.replace("`", "\\`") if password else "Not set"
+                value = (
+                    f"**IP / Host:** `{safe_host}`\n"
+                    f"**Port:** `{port}`\n"
+                    f"**Password:** `{safe_password}`"
+                )
+
+            if len(value) > 1024:
+                value = value[:1021] + "..."
+            if len(current.fields) >= 25:
+                embeds.append(current)
+                current = discord.Embed(
+                    title="Game Server — Saved RCON Info (continued)",
+                    color=THEME_COLOR,
+                )
+                current.set_thumbnail(url=THUMB_OK)
+            current.add_field(
+                name=f"{str(row['name'])} — {str(row['region'] or 'No region')}",
+                value=value,
+                inline=False,
+            )
+
+        embeds.append(current)
+        await inter.response.send_message(embeds=embeds, ephemeral=True)
+
     async def list_servers(self, inter: discord.Interaction):
         if not inter.guild:
             return await inter.response.send_message("Server only.", ephemeral=True)
