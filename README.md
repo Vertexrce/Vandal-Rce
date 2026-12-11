@@ -47,3 +47,15 @@ The website uses these authenticated routes:
 - `POST /v1/kits/give`
 
 All requests require `Authorization: Bearer <RCE_WEB_API_SECRET>`. Keep this credential server-side.
+
+
+## Dial A Ride (DAR)
+
+The Python DAR cog is included at `cogs/dar.py` and loads automatically with the other cogs.
+Register a compatible WebRCON server using `/game-server add`, then run `/dar config` and select that server.
+The panel controls the service switch, six vehicle types, persistent per-player/per-vehicle cooldowns, and spawn distance.
+Players trigger DAR with the configured Rust quick-chat phrase and select a vehicle using the listed quick-chat replies.
+
+DAR automatic vehicle spawning requires external WebRCON access and server support for `printpos`, `entity.spawn`,
+and `inventory.giveto`. It is intentionally unavailable in Nitrado RCE mode, where the bot cannot issue external
+live console commands. Logs are sent to the Discord server's system channel when one is configured.
