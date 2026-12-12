@@ -206,6 +206,52 @@ class LinkCog(commands.Cog):
     async def cog_load(self):
         await _init_db()
 
+        # Backfill Ascend 3X from links that were already saved before the
+        # website webhook was configured. This removes the need for users to
+        # run /link again just to make their existing link appear on the site.
+        site_url = os.getenv("ASCEND_SITE_URL", "").strip()
+        secret = (
+            os.getenv("BOT_WEBHOOK_SECRET", "").strip()
+            or os.getenv("ASCEND_BOT_WEBHOOK_SECRET", "").strip()
+        )
+        if not site_url or not secret:
+            print("[Ascend sync] Startup backfill skipped: website URL or webhook secret is missing.")
+            return
+
+        try:
+            async with aiosqlite.connect(DB_PATH) as db:
+                db.row_factory = aiosqlite.Row
+                cur = await db.execute("""
+                    SELECT pl.discord_id, pl.server_id, pl.gamer_tag, pl.console,
+                           gs.name AS server_name
+                    FROM player_links AS pl
+                    INNER JOIN game_servers AS gs
+                      ON gs.guild_id = pl.guild_id
+                     AND gs.server_id = pl.server_id
+                    ORDER BY pl.linked_at ASC
+                """)
+                rows = await cur.fetchall()
+
+            if not rows:
+                print("[Ascend sync] Startup backfill: no saved player links found.")
+                return
+
+            # The Ascend profile currently displays one game account per
+            # Discord user. Processing oldest to newest leaves the newest
+            # saved link as the displayed account when there are several.
+            for row in rows:
+                await _sync_ascend_link(
+                    discord_id=int(row["discord_id"]),
+                    server_id=str(row["server_id"]),
+                    server_name=str(row["server_name"]),
+                    game_name=str(row["gamer_tag"]),
+                    console=str(row["console"]),
+                )
+            print(f"[Ascend sync] Startup backfill processed {len(rows)} saved player link(s).")
+        except Exception as exc:
+            # A backfill issue must not prevent the Discord bot from loading.
+            print(f"[Ascend sync] Startup backfill failed: {exc}")
+
     # ── /link ─────────────────────────────────────────────────────────────────
 
     @app_commands.command(
