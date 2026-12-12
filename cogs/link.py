@@ -14,6 +14,7 @@ import builtins
 import os
 import time
 
+import aiohttp
 import aiosqlite
 import discord
 from discord import app_commands
@@ -95,6 +96,45 @@ async def _get_link(guild_id: int, server_id: str, discord_id: int):
             (guild_id, server_id, discord_id),
         )
         return await cur.fetchone()
+
+
+async def _sync_ascend_link(
+    discord_id: int,
+    server_id: str,
+    server_name: str,
+    game_name: str = "",
+    console: str = "",
+    unlink: bool = False,
+) -> None:
+    """Sync this verified Vandal RCE link to the Ascend 3X website."""
+    site_url = os.getenv("ASCEND_SITE_URL", "").strip().rstrip("/")
+    secret = os.getenv("ASCEND_BOT_WEBHOOK_SECRET", "").strip()
+    if not site_url or not secret:
+        return
+
+    payload = {
+        "discordId": str(discord_id),
+        "serverId": str(server_id),
+        "serverName": str(server_name)[:80],
+        "gameName": str(game_name)[:64],
+        "console": str(console)[:24],
+        "platformId": str(console)[:80],
+        "unlink": bool(unlink),
+    }
+    try:
+        timeout = aiohttp.ClientTimeout(total=8)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                f"{site_url}/api/bot/link",
+                json=payload,
+                headers={"x-ascend-secret": secret},
+            ) as response:
+                if response.status >= 400:
+                    detail = (await response.text())[:300]
+                    print(f"[Ascend sync] HTTP {response.status}: {detail}")
+    except Exception as exc:
+        # A website outage must not prevent a player's Vandal RCE link/unlink action.
+        print(f"[Ascend sync] Could not reach website: {exc}")
 
 
 # ── Autocomplete ──────────────────────────────────────────────────────────────
@@ -204,6 +244,13 @@ class LinkCog(commands.Cog):
         # Block re-linking if already linked — show public embed with their info
         existing = await _get_link(inter.guild.id, server_id, inter.user.id)
         if existing:
+            await _sync_ascend_link(
+                discord_id=inter.user.id,
+                server_id=server_id,
+                server_name=server,
+                game_name=existing["gamer_tag"],
+                console=existing["console"],
+            )
             console_label = "Xbox" if existing["console"] == "xbox" else "PlayStation"
             role_id = await _get_linked_role_id(inter.guild.id, server_id)
             role_obj = inter.guild.get_role(int(role_id)) if role_id else None
@@ -251,6 +298,14 @@ class LinkCog(commands.Cog):
                 (inter.guild.id, server_id, inter.user.id, gamer_tag, console, int(time.time())),
             )
             await db.commit()
+
+        await _sync_ascend_link(
+            discord_id=inter.user.id,
+            server_id=server_id,
+            server_name=server,
+            game_name=gamer_tag,
+            console=console,
+        )
 
         # Add linked_user_role if configured
         role_id = await _get_linked_role_id(inter.guild.id, server_id)
@@ -334,6 +389,13 @@ class LinkCog(commands.Cog):
                 (inter.guild.id, server_id, inter.user.id),
             )
             await db.commit()
+
+        await _sync_ascend_link(
+            discord_id=inter.user.id,
+            server_id=server_id,
+            server_name=server,
+            unlink=True,
+        )
 
         # Remove linked_user_role if configured
         role_id = await _get_linked_role_id(inter.guild.id, server_id)
