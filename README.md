@@ -19,6 +19,19 @@ Expose the service on the selected port or use the platform's private service UR
 
 The existing `requirements.txt` already includes `aiohttp`. `procfile` continues to run `python bot.py`.
 
+## Ascend 3X profile game-account sync
+
+The `cogs/link.py` cog can mirror each verified `/link` and `/unlink` action to the separate Ascend 3X website. This lets a signed-in user see their linked Rust Console Edition account(s) in the website account overview. Each game-server link is stored separately.
+
+Set these variables on the Vandal RCE Railway service:
+
+| Variable | Value |
+|---|---|
+| `ASCEND_SITE_URL` | The base URL of your Ascend 3X website, for example `https://your-ascend-site.up.railway.app` |
+| `ASCEND_BOT_WEBHOOK_SECRET` | The exact same private value as `BOT_WEBHOOK_SECRET` on the Ascend 3X website service |
+
+On the Ascend 3X Railway service, keep `BOT_WEBHOOK_SECRET` set to a private random value of at least 32 characters. Do not publish or commit this value. Both services must use the exact same secret. After setting the variables, redeploy both services. The sync is best-effort: a temporary website outage will not block a Discord link or unlink command.
+
 ## Clan setup and website behavior
 
 1. Register the game server with `/game-server add`.
